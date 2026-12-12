@@ -1,0 +1,96 @@
+# syntax=docker/dockerfile:1.7
+#
+# NVIDIA Jetson (JetPack 5 / L4T R35, CUDA 11.4) image, e.g. AGX Xavier.
+# Build on the Jetson itself or any arm64 host:
+#   docker build -f Containerfile.jetson -t localhost/local-nest-mini:jetson .
+# Run the assistant with the NVIDIA runtime so whisper can use the GPU
+# (see compose.jetson.yml). Without it, whisper falls back to the CPU binary.
+
+ARG L4T_CUDA=11.4.19
+
+FROM nvcr.io/nvidia/l4t-cuda:${L4T_CUDA}-devel AS whisper-build
+
+# whisper.cpp release verified to compile with CUDA 11.4 (nvcc 11.4.315, the
+# JetPack 5 compiler) for sm_72. Re-verify before bumping: current llama.cpp
+# ggml uses NVML symbols and constexpr code that CUDA 11.4 rejects, and that
+# code reaches whisper.cpp when it syncs ggml.
+ARG WHISPER_REF=v1.9.6
+# Xavier's Carmel cores: ARMv8.2-A with half-precision arithmetic, without
+# dot-product instructions. Check `grep -o 'asimd[a-z]*' /proc/cpuinfo` on
+# another Jetson before changing this.
+ARG GGML_ARM_ARCH=armv8.2-a+fp16
+ARG CUDA_ARCH=72
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates git build-essential python3-pip \
+ && pip3 install --no-cache-dir 'cmake>=3.24,<4'
+
+RUN git clone --depth 1 --branch "$WHISPER_REF" https://github.com/ggml-org/whisper.cpp /src
+
+# CPU build: the fallback when the GPU is unavailable.
+RUN cmake -S /src -B /src/build-cpu -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+      -DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH="$GGML_ARM_ARCH" \
+      -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_EXAMPLES=ON \
+ && cmake --build /src/build-cpu --target whisper-cli -j"$(nproc)"
+
+# CUDA build for the Xavier's Volta GPU. Integrated Jetson GPUs lack virtual
+# memory management, hence GGML_CUDA_NO_VMM.
+RUN cmake -S /src -B /src/build-cuda -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+      -DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH="$GGML_ARM_ARCH" \
+      -DGGML_CUDA=ON -DGGML_CUDA_NO_VMM=ON -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCH" \
+      -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_EXAMPLES=ON \
+ && cmake --build /src/build-cuda --target whisper-cli -j"$(nproc)"
+
+
+FROM nvcr.io/nvidia/l4t-cuda:${L4T_CUDA}-runtime AS runtime
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    DEBIAN_FRONTEND=noninteractive \
+    HOME=/app \
+    HF_HOME=/app/.cache/huggingface \
+    UV_PYTHON_INSTALL_DIR=/opt/python \
+    PATH=/opt/venv/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# Ubuntu 20.04 ships Python 3.8; the app needs 3.12. uv installs a standalone
+# CPython build (compatible with this glibc) at image build time.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl ffmpeg libgomp1 git python3-pip \
+ && pip3 install --no-cache-dir uv \
+ && uv python install 3.12 \
+ && uv venv --seed --python 3.12 /opt/venv \
+ && uv venv --seed --python 3.12 /opt/fast-tts \
+ && apt-get clean && find /var/lib/apt/lists -type f -delete
+
+WORKDIR /app
+
+COPY requirements.txt /app/requirements.txt
+RUN /opt/venv/bin/pip install --no-cache-dir -r /app/requirements.txt
+# torch==2.11.0+cpu is published for aarch64, so the shared pin works here.
+COPY requirements-fast-tts.txt /app/requirements-fast-tts.txt
+RUN /opt/fast-tts/bin/pip install --no-cache-dir -r /app/requirements-fast-tts.txt
+# On aarch64 with glibc 2.31, sentencepiece's bundled libgomp fails to load
+# late ("cannot allocate memory in static TLS block"). Preloading it fixes
+# that; the worker still sets its own torch thread count.
+RUN gomp=$(ls /opt/fast-tts/lib/python3.12/site-packages/sentencepiece.libs/libgomp-*.so*) \
+ && printf '#!/bin/sh\nLD_PRELOAD="%s${LD_PRELOAD:+:$LD_PRELOAD}" exec /opt/fast-tts/bin/python "$@"\n' "$gomp" \
+      > /usr/local/bin/fast-tts-python \
+ && chmod 0755 /usr/local/bin/fast-tts-python \
+ && /usr/local/bin/fast-tts-python -I -c "import torch, pocket_tts, sentencepiece"
+ENV FAST_TTS_PYTHON=/usr/local/bin/fast-tts-python
+
+COPY --from=whisper-build /src/build-cpu/bin/whisper-cli /usr/local/bin/whisper-cli
+COPY --from=whisper-build /src/build-cuda/bin/whisper-cli /usr/local/bin/whisper-cuda
+ENV WHISPER_BIN=/usr/local/bin/whisper-cli \
+    WHISPER_GPU_BIN=/usr/local/bin/whisper-cuda
+
+RUN mkdir -p /app/models/stt /app/.cache /data/streams /data/tts /data/logs
+
+COPY app /app/app
+COPY nest_relay.py /app/nest_relay.py
+COPY start-proxy.sh /app/start-proxy.sh
+RUN chmod 0755 /app/start-proxy.sh \
+ && python -m compileall -q /app/app
+
+EXPOSE 8099
+CMD ["python", "-m", "app.server"]

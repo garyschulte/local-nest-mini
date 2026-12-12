@@ -1,0 +1,95 @@
+# Standalone stack for an NVIDIA Jetson (JetPack 5), e.g. AGX Xavier.
+# Unlike compose.yml it does not need local-infra and has no ARP/DNS helper:
+# the router's DNS points the Nest's Google hostnames at this machine.
+#
+#   docker compose -f compose.jetson.yml up -d --build
+#
+# Settings (LLM_*, ASSISTANT_LANG, ...) come from .env in this directory.
+# The Nest connects on 443/80; the proxy listens on 18445/18081. Redirect them
+# for the Nest only, on the Jetson host (replace the address):
+#   sudo iptables -t nat -A PREROUTING -s 192.168.8.174 -p tcp --dport 443 -j REDIRECT --to-ports 18445
+#   sudo iptables -t nat -A PREROUTING -s 192.168.8.174 -p tcp --dport 80  -j REDIRECT --to-ports 18081
+
+x-runtime: &runtime
+  image: localhost/local-nest-mini:jetson
+  build:
+    context: .
+    dockerfile: Containerfile.jetson
+  network_mode: host
+  init: true
+  restart: unless-stopped
+  env_file: .env
+  volumes:
+    - ./data:/data
+    - ./proxy-config:/app/proxy-config
+    - ./models/stt:/app/models/stt:ro
+    - ./models/fast-tts:/app/models/fast-tts:ro
+
+services:
+  nest-assistant:
+    <<: *runtime
+    # NVIDIA runtime exposes the integrated GPU to whisper-cuda. Without it
+    # the assistant still runs, with CPU transcription.
+    runtime: nvidia
+    command: ["python", "-m", "app.server"]
+    environment:
+      DATA_DIR: /data
+      TTS_DIR: /data/tts
+      STT_MODEL: ${STT_MODEL:-/app/models/stt/ggml-base.en.bin}
+      FAST_TTS_PYTHON: /usr/local/bin/fast-tts-python
+      FAST_TTS_DIR: /app/models/fast-tts
+      LISTEN_HOST: 0.0.0.0
+      LISTEN_PORT: "8099"
+      MONITOR_ENABLED: "1"
+      MONITOR_HOST: 0.0.0.0
+      MONITOR_PORT: "53412"
+      NATIVE_TEMPLATE: /data/native-template.bin
+      NATIVE_NOSPEECH_TEMPLATE: /data/native-nospeech.bin
+      HF_HUB_OFFLINE: "1"
+    mem_limit: 8g
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8099/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 90s
+
+  nest-s3:
+    <<: *runtime
+    command: ["python", "-m", "app.s3_server"]
+    environment:
+      DATA_DIR: /data
+      PROXY_CONFIG: /app/proxy-config
+      ASSISTANT_URL: http://127.0.0.1:8099
+      NATIVE_TEMPLATE: /data/native-template.bin
+      NATIVE_NOSPEECH_TEMPLATE: /data/native-nospeech.bin
+    mem_limit: 512m
+    depends_on:
+      nest-assistant:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.s3_health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  nest-proxy:
+    <<: *runtime
+    command: ["/app/start-proxy.sh"]
+    environment:
+      DATA_DIR: /data
+      PROXY_CONFIG: /app/proxy-config
+      ASSISTANT_URL: http://127.0.0.1:8099
+      ASSISTANT_ENABLED: "1"
+      OUTPUT_MODE: native
+      ALLOW_GOOGLE_UPSTREAM: "0"
+      NATIVE_TEMPLATE: /data/native-template.bin
+    mem_limit: 512m
+    depends_on:
+      nest-s3:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; [socket.create_connection(('127.0.0.1', p), 2).close() for p in (18081, 18445)]"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
