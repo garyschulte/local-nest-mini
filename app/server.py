@@ -11,6 +11,7 @@ import threading
 import tempfile
 import time
 import traceback
+import urllib.request
 import uuid
 import wave
 from functools import lru_cache
@@ -38,6 +39,14 @@ TTS_DIR.mkdir(parents=True, exist_ok=True)
 STT_MODEL = Path(os.environ.get("STT_MODEL", "/app/models/stt/futo.bin"))
 WHISPER_BIN = Path(os.environ.get("WHISPER_BIN", "/usr/local/bin/whisper-cli"))
 WHISPER_GPU_BIN = os.environ.get("WHISPER_GPU_BIN", "")
+# Optional resident whisper.cpp server (keeps the model loaded and the GPU warm).
+# When it fails, transcription falls back to the CLI binaries above.
+WHISPER_SERVER_URL = os.environ.get("WHISPER_SERVER_URL", "").rstrip("/")
+WHISPER_SERVER_TIMEOUT = float(os.environ.get("WHISPER_SERVER_TIMEOUT", "30"))
+# Greedy decoding by default: whisper-cli otherwise uses a 5-wide beam search,
+# five times the decoder work for little gain on short voice commands.
+STT_BEAM_SIZE = int(os.environ.get("STT_BEAM_SIZE", "1"))
+STT_BEST_OF = int(os.environ.get("STT_BEST_OF", "1"))
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 TTS_BACKEND = os.environ.get("TTS_BACKEND", "silero_pocket").lower()
 FAST_TTS = FastTTS(
@@ -182,6 +191,37 @@ def _prepare_audio(source: Path, destination: Path, task_id: str | None = None):
         raise RuntimeError(result.stderr.decode(errors="replace").strip() or "audio conversion failed")
 
 
+def _multipart(fields: dict, filename: str, content: bytes) -> tuple[bytes, str]:
+    boundary = uuid.uuid4().hex
+    parts = []
+    for name, value in fields.items():
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode())
+    parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+                 'Content-Type: audio/wav\r\n\r\n'.encode() + content + b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode())
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+def _transcribe_server(wav: Path, lang: str, audio_ctx: int, task_id: str | None) -> str | None:
+    """Transcribe with the resident whisper-server; None means fall back to the CLI."""
+    TASKS.check(task_id)
+    body, content_type = _multipart({
+        "language": lang, "audio_ctx": audio_ctx, "beam_size": STT_BEAM_SIZE,
+        "best_of": STT_BEST_OF, "no_timestamps": "true", "response_format": "json",
+    }, wav.name, wav.read_bytes())
+    request = urllib.request.Request(f"{WHISPER_SERVER_URL}/inference", data=body,
+                                     headers={"Content-Type": content_type}, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=WHISPER_SERVER_TIMEOUT) as response:
+            payload = json.loads(response.read())
+        text = payload["text"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(json.dumps({"kind": "whisper_server_failed", "error": str(exc)[-500:]}), flush=True)
+        return None
+    TASKS.check(task_id)
+    return " ".join(line.strip() for line in str(text).splitlines() if line.strip())
+
+
 def transcribe_audio(source: Path, lang: str = "auto", task_id: str | None = None) -> str:
     if not STT_MODEL.is_file():
         raise RuntimeError(f"STT model missing: {STT_MODEL}")
@@ -196,7 +236,18 @@ def transcribe_audio(source: Path, lang: str = "auto", task_id: str | None = Non
         lang = (lang or "auto").lower()
         if lang not in {"auto", "en", "ru"}:
             raise ValueError("lang must be auto, en, or ru")
+        if WHISPER_SERVER_URL:
+            text = _transcribe_server(wav, lang, audio_ctx, task_id)
+            if text is not None:
+                if task_id:
+                    elapsed = time.monotonic() - started
+                    TASKS.start(task_id, "transcribe", metrics={
+                        "local": True, "backend": "whisper-server", "audio_seconds": duration,
+                        "first_chunk_seconds": elapsed, "total_seconds": elapsed,
+                    })
+                return text
         args = ["-m", STT_MODEL, "-l", lang, "-t", STT_THREADS, "-nt", "-np",
+                "-bs", STT_BEAM_SIZE, "-bo", STT_BEST_OF,
                 "--audio-ctx", str(audio_ctx), "-f", wav]
         result = None
         if WHISPER_GPU_BIN:

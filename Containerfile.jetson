@@ -39,7 +39,7 @@ RUN cmake -S /src -B /src/build-cuda -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_L
       -DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH="$GGML_ARM_ARCH" \
       -DGGML_CUDA=ON -DGGML_CUDA_NO_VMM=ON -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCH" \
       -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_EXAMPLES=ON \
- && cmake --build /src/build-cuda --target whisper-cli -j"$(nproc)"
+ && cmake --build /src/build-cuda --target whisper-cli whisper-server -j"$(nproc)"
 
 
 FROM nvcr.io/nvidia/l4t-cuda:${L4T_CUDA}-runtime AS runtime
@@ -83,13 +83,20 @@ COPY --from=whisper-build /src/build-cpu/bin/whisper-cli /usr/local/bin/whisper-
 COPY --from=whisper-build /src/build-cuda/bin/whisper-cli /usr/local/bin/whisper-cuda
 ENV WHISPER_BIN=/usr/local/bin/whisper-cli \
     WHISPER_GPU_BIN=/usr/local/bin/whisper-cuda
+# Resident server (start-stt.sh): keeps the model loaded and the GPU warm.
+COPY --from=whisper-build /src/build-cuda/bin/whisper-server /usr/local/bin/whisper-server
+# Hugging Face -> ggml converter matching this whisper.cpp release
+# (host/convert-futo-stt.sh), and a sample clip for the server warm-up.
+COPY --from=whisper-build /src/models/convert-h5-to-ggml.py /opt/whisper/convert-h5-to-ggml.py
+COPY --from=whisper-build /src/samples/jfk.wav /opt/whisper/jfk.wav
 
 RUN mkdir -p /app/models/stt /app/.cache /data/streams /data/tts /data/logs
 
 COPY app /app/app
 COPY nest_relay.py /app/nest_relay.py
 COPY start-proxy.sh /app/start-proxy.sh
-RUN chmod 0755 /app/start-proxy.sh \
+COPY start-stt.sh /app/start-stt.sh
+RUN chmod 0755 /app/start-proxy.sh /app/start-stt.sh \
  && python -m compileall -q /app/app
 
 EXPOSE 8099

@@ -37,6 +37,64 @@ class TranscriptionTests(unittest.TestCase):
         args = cpu_call.args[0]
         self.assertEqual(args[args.index("--audio-ctx") + 1], "89")
 
+    def test_cli_uses_greedy_decoding(self):
+        cpu = subprocess.CompletedProcess([], 0, b"Hello.\n", b"")
+        with tempfile.TemporaryDirectory() as temp:
+            model = Path(temp) / "model.bin"
+            model.touch()
+            with patch.object(server, "STT_MODEL", model), \
+                 patch.object(server, "WHISPER_GPU_BIN", ""), \
+                 patch.object(server, "WHISPER_SERVER_URL", ""), \
+                 patch.object(server, "_prepare_audio", side_effect=self.prepare_wav), \
+                 patch.object(server, "_run", return_value=cpu) as run:
+                self.assertEqual(server.transcribe_audio(Path("source"), "en"), "Hello.")
+        args = run.call_args.args[0]
+        self.assertEqual(args[args.index("-bs") + 1], 1)
+        self.assertEqual(args[args.index("-bo") + 1], 1)
+
+    def test_whisper_server_is_used_when_configured(self):
+        class Response:
+            def __init__(self, body):
+                self.body = body
+            def read(self):
+                return self.body
+            def __enter__(self):
+                return self
+            def __exit__(self, *exc):
+                return False
+
+        with tempfile.TemporaryDirectory() as temp:
+            model = Path(temp) / "model.bin"
+            model.touch()
+            with patch.object(server, "STT_MODEL", model), \
+                 patch.object(server, "WHISPER_SERVER_URL", "http://stt"), \
+                 patch.object(server, "_prepare_audio", side_effect=self.prepare_wav), \
+                 patch.object(server.urllib.request, "urlopen",
+                              return_value=Response(b'{"text": " Hello there.\\n"}')) as urlopen, \
+                 patch.object(server, "_run") as run:
+                self.assertEqual(server.transcribe_audio(Path("source"), "en"), "Hello there.")
+        run.assert_not_called()
+        request = urlopen.call_args.args[0]
+        self.assertEqual(request.full_url, "http://stt/inference")
+        self.assertIn(b'name="audio_ctx"\r\n\r\n89\r\n', request.data)
+        self.assertIn(b'name="beam_size"\r\n\r\n1\r\n', request.data)
+        self.assertIn(b'name="file"; filename="input.wav"', request.data)
+
+    def test_whisper_server_failure_falls_back_to_cli(self):
+        cpu = subprocess.CompletedProcess([], 0, b"Hello.\n", b"")
+        with tempfile.TemporaryDirectory() as temp:
+            model = Path(temp) / "model.bin"
+            model.touch()
+            with patch.object(server, "STT_MODEL", model), \
+                 patch.object(server, "WHISPER_SERVER_URL", "http://stt"), \
+                 patch.object(server, "WHISPER_GPU_BIN", ""), \
+                 patch.object(server, "_prepare_audio", side_effect=self.prepare_wav), \
+                 patch.object(server.urllib.request, "urlopen",
+                              side_effect=ConnectionRefusedError("refused")), \
+                 patch.object(server, "_run", return_value=cpu) as run:
+                self.assertEqual(server.transcribe_audio(Path("source"), "en"), "Hello.")
+        self.assertEqual(run.call_args.args[0][0], server.WHISPER_BIN)
+
     def test_interrupted_vulkan_run_does_not_start_cpu(self):
         with tempfile.TemporaryDirectory() as temp:
             model = Path(temp) / "model.bin"

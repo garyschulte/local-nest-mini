@@ -26,16 +26,36 @@ x-runtime: &runtime
     - ./models/fast-tts:/app/models/fast-tts:ro
 
 services:
+  # Resident whisper.cpp server: loads the model once and keeps the GPU warm.
+  # Starting a fresh whisper process per request costs ~4 s of CUDA set-up on
+  # a Xavier, more than the transcription itself. Listens on 127.0.0.1 only.
+  nest-stt:
+    <<: *runtime
+    runtime: nvidia
+    command: ["/app/start-stt.sh"]
+    environment:
+      STT_MODEL: ${STT_MODEL:-/app/models/stt/futo-base.en.bin}
+      STT_SERVER_PORT: "8178"
+      STT_THREADS: "4"
+    mem_limit: 3g
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8178/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 60s
+
   nest-assistant:
     <<: *runtime
-    # NVIDIA runtime exposes the integrated GPU to whisper-cuda. Without it
-    # the assistant still runs, with CPU transcription.
-    runtime: nvidia
     command: ["python", "-m", "app.server"]
     environment:
       DATA_DIR: /data
       TTS_DIR: /data/tts
-      STT_MODEL: ${STT_MODEL:-/app/models/stt/ggml-base.en.bin}
+      STT_MODEL: ${STT_MODEL:-/app/models/stt/futo-base.en.bin}
+      # Transcribe with nest-stt. If it is down, fall back to the CPU
+      # whisper-cli (a cold whisper-cuda process is slower than the CPU).
+      WHISPER_SERVER_URL: http://127.0.0.1:8178
+      WHISPER_GPU_BIN: ""
       FAST_TTS_PYTHON: /usr/local/bin/fast-tts-python
       FAST_TTS_DIR: /app/models/fast-tts
       LISTEN_HOST: 0.0.0.0
@@ -47,6 +67,9 @@ services:
       NATIVE_NOSPEECH_TEMPLATE: /data/native-nospeech.bin
       HF_HUB_OFFLINE: "1"
     mem_limit: 8g
+    depends_on:
+      nest-stt:
+        condition: service_started
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8099/health"]
       interval: 10s
