@@ -327,6 +327,61 @@ If the Nest stalls on a host that is still blocked, the proxy logs
 `upstream_blocked` with the exact host and path. If it fails the handshake for
 a host, add that host to `PASSTHROUGH_HOSTS` and retry.
 
+## Onboarding an additional speaker
+
+A speaker whose cloud state is stale — one that has been unplugged for a while,
+or that was never part of a capture window — will not accept a voice turn even
+though TLS succeeds. It says "Hm. Something went wrong. Try again in a few
+seconds", and the proxy logs a retry loop against a control-plane host, for
+example:
+
+```
+upstream_blocked  lycraservice-pa.googleapis.com  /nest.cloud.platform.lycra.LycraService/Update  → 503
+```
+
+It needs its control plane to reach Google once, exactly as the first speaker
+did. It does **not** need its own template: `nest_relay.py` routes the Assistant
+host to the local S3 server before it consults `ALLOW_GOOGLE_UPSTREAM`, so voice
+turns are still answered locally from the existing `native-template.bin`.
+
+The `init` profile runs a second proxy on ports 19445/19081 so you can do this
+for one speaker without taking the others out of offline mode:
+
+```sh
+NEW_MAC=aa:bb:cc:dd:ee:ff
+docker compose -f compose.jetson.yml --profile init up -d nest-proxy-init
+
+# point only the new speaker at it
+sudo iptables -t nat -D PREROUTING -m mac --mac-source $NEW_MAC -p tcp --dport 443 -j REDIRECT --to-ports 18445
+sudo iptables -t nat -D PREROUTING -m mac --mac-source $NEW_MAC -p tcp --dport 80  -j REDIRECT --to-ports 18081
+sudo iptables -t nat -A PREROUTING -m mac --mac-source $NEW_MAC -p tcp --dport 443 -j REDIRECT --to-ports 19445
+sudo iptables -t nat -A PREROUTING -m mac --mac-source $NEW_MAC -p tcp --dport 80  -j REDIRECT --to-ports 19081
+
+docker compose -f compose.jetson.yml logs -f nest-proxy-init | grep '"kind"' | grep -v generate_204
+```
+
+Wait for the control-plane retries to stop, then ask it a question. When it
+answers locally, put it back on the offline proxy and stop the init proxy:
+
+```sh
+sudo iptables -t nat -D PREROUTING -m mac --mac-source $NEW_MAC -p tcp --dport 443 -j REDIRECT --to-ports 19445
+sudo iptables -t nat -D PREROUTING -m mac --mac-source $NEW_MAC -p tcp --dport 80  -j REDIRECT --to-ports 19081
+sudo iptables -t nat -A PREROUTING -m mac --mac-source $NEW_MAC -p tcp --dport 443 -j REDIRECT --to-ports 18445
+sudo iptables -t nat -A PREROUTING -m mac --mac-source $NEW_MAC -p tcp --dport 80  -j REDIRECT --to-ports 18081
+docker compose -f compose.jetson.yml --profile init stop nest-proxy-init
+sudo netfilter-persistent save
+```
+
+The same firmware blocklist applies as during capture, so `dl.google.com` and
+the other update hosts are still refused while the window is open. Check
+`has_update: false` first and keep it short.
+
+Also add the new speaker to the AdGuard rewrite client scope and to the
+router's WAN reject rule, or none of the above applies to it.
+
+`PROXY_HTTPS_PORT`, `PROXY_HTTP_PORT` and `PROXY_FLOW_FILE` are what make a
+second proxy possible; each instance needs its own flow file.
+
 ## Measured performance (AGX Xavier 32 GB)
 
 Per voice turn, `gemma4:e4b` loaded and warm:
