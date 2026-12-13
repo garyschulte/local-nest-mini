@@ -53,6 +53,10 @@ ALLOW_GOOGLE_UPSTREAM = os.environ.get('ALLOW_GOOGLE_UPSTREAM', '0') == '1'
 S3_SERVER_PORT = int(os.environ.get('S3_SERVER_PORT', '18444'))
 OFFLINE_BOOTSTRAP_ENABLED = os.environ.get('OFFLINE_BOOTSTRAP_ENABLED', '1') == '1'
 NATIVE_TEMPLATE = Path(os.environ.get('NATIVE_TEMPLATE', str(DATA_DIR / 'native-template.bin')))
+# Captured Cast base config, replayed offline. A rebooted Nest fetches this
+# before it will accept a voice turn and refuses to start on a 503.
+CAST_BASECONFIG = Path(os.environ.get('CAST_BASECONFIG', str(DATA_DIR / 'cast-baseconfig.bin')))
+BASECONFIG_PATH = '/cast/chromecast/device/baseconfig'
 # Narrow exceptions to offline mode: comma-separated "host" or "host/path-prefix"
 # entries forwarded to Google while every other request stays local or blocked.
 # Template capture uses it for the Nest's OAuth token refresh only.
@@ -283,6 +287,12 @@ class NestRelay:
             elif host in {'connectivitycheck.gstatic.com', 'clients1.google.com'} and path == '/generate_204':
                 flow.response = http.Response.make(204, b'', {'alt-svc': 'clear'})
                 log('local_connectivity', host=host, path=path, client=client)
+            elif host == 'clients3.google.com' and path == BASECONFIG_PATH and CAST_BASECONFIG.is_file():
+                body = CAST_BASECONFIG.read_bytes()
+                flow.response = http.Response.make(200, body, {
+                    'content-type': 'application/protobuf',
+                    'cache-control': 'no-store', 'alt-svc': 'clear'})
+                log('local_baseconfig', host=host, path=path, bytes=len(body), client=client)
             elif OFFLINE_BOOTSTRAP_ENABLED and host == 'clients3.google.com' and path == '/cast/orchestration/googleoauthtoken':
                 try:
                     body = load_token_response(DATA_DIR)

@@ -1,6 +1,7 @@
 import os
 import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -131,6 +132,25 @@ class OfflineRoutingTest(unittest.TestCase):
         with patch.object(nest_relay, "UPSTREAM_ALLOW", allow):
             self.assertEqual(self.hello("assistant-s3-pa.googleapis.com").context.server.address,
                              ("127.0.0.1", 18444))
+
+    def test_stored_base_config_is_served_offline(self):
+        path = "/cast/chromecast/device/baseconfig"
+        # Without a stored copy the request fails closed, as before.
+        self.assertEqual(self.request("clients3.google.com", path).response.status_code, 503)
+        with tempfile.TemporaryDirectory() as directory:
+            stored = Path(directory) / "cast-baseconfig.bin"
+            stored.write_bytes(b"protobuf bytes")
+            with patch.object(nest_relay, "CAST_BASECONFIG", stored):
+                flow = self.request("clients3.google.com", path + "?m=Nest+Audio")
+                self.assertEqual(flow.response.status_code, 200)
+                self.assertEqual(flow.response.content, b"protobuf bytes")
+                self.assertEqual(flow.response.headers["content-type"], "application/protobuf")
+                # Serving it never opens a cloud destination.
+                self.assertEqual(self.hello("clients3.google.com").context.server.address,
+                                 ("blocked.invalid", 443))
+                # Other paths on that host are unaffected.
+                self.assertEqual(self.request("clients3.google.com", "/cast/chromecast/device/app")
+                                 .response.status_code, 503)
 
     def test_upstream_allowlist_never_widens_the_firmware_block(self):
         # A careless entry must not become a route to firmware.

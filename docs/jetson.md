@@ -362,6 +362,46 @@ docker compose -f compose.jetson.yml logs nest-proxy | grep local_bootstrap
 the capture and init profiles do so the Nest can refresh against Google during
 those windows.
 
+## Local Cast base config
+
+A rebooted Nest fetches
+`clients3.google.com/cast/chromecast/device/baseconfig` and will not accept a
+voice turn if it is answered with 503. The reply is about 620 KB of protobuf
+wrapping JSON — Cast receiver flags, player versions, per-device-type defaults.
+It is Google's global configuration rather than per-device data, so a captured
+copy can be replayed to every speaker.
+
+Capture it once by allowing the path upstream, then store and re-close:
+
+```sh
+set_env() { sed -i "/^$1=/d" .env; echo "$1=$2" >> .env; }
+
+set_env UPSTREAM_ALLOW clients3.google.com/cast/chromecast
+docker compose -f compose.jetson.yml up -d --force-recreate nest-proxy
+# reboot the Nest so it fetches it, then:
+docker compose -f compose.jetson.yml exec nest-proxy python -m app.capture_baseconfig --list
+docker compose -f compose.jetson.yml exec nest-proxy python -m app.capture_baseconfig
+sed -i '/^UPSTREAM_ALLOW=/d' .env
+docker compose -f compose.jetson.yml up -d --force-recreate nest-proxy
+```
+
+It reads mitmproxy's own flow file (`PROXY_FLOW_FILE`, by default
+`data/nest-traffic.mitm`), so no extra capture plumbing is needed — the reply is
+already recorded. It stores the newest successful one as
+`data/cast-baseconfig.bin`, mode 0600.
+
+`nest_relay.py` then serves those bytes for that exact path in offline mode,
+with no cloud connection. Confirm with:
+
+```sh
+docker compose -f compose.jetson.yml logs nest-proxy | grep local_baseconfig
+```
+
+It is a snapshot and is never refreshed, which is the intent. Two fetches by
+the same device differ slightly, so there is no canonical copy; any recent one
+works. Re-capture if a new device model or firmware needs different config.
+Without the file the path fails closed with 503, exactly as before.
+
 ## Onboarding an additional speaker
 
 A speaker whose cloud state is stale — one that has been unplugged for a while,
@@ -429,9 +469,25 @@ The hosts involved so far:
 
 | Host | Decryptable | Notes |
 | --- | --- | --- |
+| `clients3.google.com/cast/chromecast/device/baseconfig` | yes | **required at boot**; serve locally, see above |
+| `play.googleapis.com` | no, pins | rejects the forged chain; needs passthrough |
+| `homeplatformmesh-pa.googleapis.com` | no, pins | disconnects mid-handshake; needs passthrough |
 | `lycraservice-pa.googleapis.com` | yes | Nest cloud platform `.../LycraService/Update` |
-| `play.googleapis.com` | no, pins | rejects the forged chain outright |
-| `homeplatformmesh-pa.googleapis.com` | no, pins | disconnects mid-handshake |
+| `www.googleapis.com` | no, pins | not yet needed by either speaker |
+| `mtalk.google.com` | n/a | push channel, not HTTP; would need passthrough |
+
+Correctly refused and safe to leave refused, despite noisy retries:
+
+| Host + path | What it is |
+| --- | --- |
+| `tools.google.com/service/update2` | Omaha firmware update check |
+| `clients4.google.com/uma/v2` | usage metrics |
+| `gcm-http.googleapis.com/c2dm/register3` | push registration |
+| `android.clients.google.com/c2dm/register3` | push registration |
+
+Note that `tools.google.com` cannot be opened with `UPSTREAM_ALLOW` even by
+mistake: `/service/update2` is in the firmware blocklist, which is applied to
+allowlisted hosts too.
 
 The pinned ones cannot be spoofed. We cannot decrypt them, so we cannot learn
 their protocol, so the `app/bootstrap.py` approach used for `googleoauthtoken`
@@ -447,17 +503,20 @@ PASSTHROUGH_ALWAYS=1
 PASSTHROUGH_HOSTS=play.googleapis.com,homeplatformmesh-pa.googleapis.com
 ```
 
-`BLACKHOLE_HOSTS` is the one to try first, and it costs nothing if it fails.
-The theory is that a client treats a certificate error as a fault worth
-retrying forever, but a dead connection as "offline, carry on degraded".
-Blackholed hosts are routed to `127.0.0.1:1`, which never listens, so the
-connection is dropped before any certificate is sent. It is checked before
-`PASSTHROUGH_HOSTS`, and the Assistant route still wins over both.
+`BLACKHOLE_HOSTS` **was tried and did not help.** The theory was that a client
+treats a certificate error as a fault worth retrying forever but a dead
+connection as "offline, carry on degraded". The Nest Audio treats both the
+same: blackholed hosts were refused cleanly and it still would not start. The
+option remains for experimenting with other devices. Blackholed hosts are
+routed to `127.0.0.1:1`, which never listens, so the connection is dropped
+before any certificate is sent. It is checked **before** `PASSTHROUGH_HOSTS`,
+so a host in both lists is refused — which silently defeats a passthrough test
+if an old `BLACKHOLE_HOSTS` line is still in `.env`.
 
-`PASSTHROUGH_ALWAYS=1` is the fallback that is known to work, at the cost of
-two permanently open encrypted tunnels to Google whose contents are not
-visible. Voice stays entirely local, every decryptable host stays blocked, and
-the firmware hosts remain unreachable.
+`PASSTHROUGH_ALWAYS=1` is the working configuration, at the cost of two
+permanently open encrypted tunnels to Google whose contents are not visible.
+Voice stays entirely local, every decryptable host is answered locally or
+blocked, and the firmware hosts remain unreachable.
 
 Restart the proxy after changing either:
 
