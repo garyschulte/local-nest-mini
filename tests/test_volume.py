@@ -129,6 +129,10 @@ class SpeakerContextTests(unittest.TestCase):
             self.assertIsNone(skills.voice_for(None))
         with patch.object(skills, "VOICE", "alba"):
             self.assertIsNone(skills.voice_for("voice-task"))
+        with patch.object(skills, "PITCH", -3.0):
+            self.assertEqual(skills.pitch_for("voice-task"), -3.0)
+            self.assertEqual(skills.pitch_for("some-llm-task"), 0.0)
+            self.assertEqual(skills.pitch_for(None), 0.0)
 
 
 if __name__ == "__main__":

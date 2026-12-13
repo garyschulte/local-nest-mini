@@ -416,6 +416,31 @@ def _synthesize_omnivoice(text, lang, output, task_id, cpu_only_reason=None):
         OMNIVOICE_LOCK.release()
 
 
+def pitch_filter(semitones: float, rate: int) -> str:
+    """ffmpeg filter shifting pitch by semitones while keeping the speed:
+    resample to change pitch and tempo together, then undo the tempo."""
+    factor = 2 ** (semitones / 12)
+    return f"asetrate={round(rate * factor)},aresample={rate},atempo={1 / factor:.6f}"
+
+
+def shift_pitch(path: Path, semitones: float, task_id=None) -> None:
+    """Shift a WAV's pitch in place. On failure the unshifted speech is kept."""
+    with wave.open(str(path), "rb") as source:
+        rate = source.getframerate()
+    shifted = path.with_name(path.stem + "-pitch.wav")
+    try:
+        result = _run(["ffmpeg", "-v", "error", "-y", *FFMPEG_THREADS, "-i", path,
+                       "-af", pitch_filter(semitones, rate), "-c:a", "pcm_s16le", shifted],
+                      timeout=30, task_id=task_id)
+        if result.returncode or not shifted.is_file():
+            raise RuntimeError(result.stderr.decode(errors="replace").strip() or "ffmpeg failed")
+        shifted.replace(path)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        print(json.dumps({"kind": "pitch_shift_failed", "error": str(exc)[-300:]}), flush=True)
+    finally:
+        shifted.unlink(missing_ok=True)
+
+
 def synthesize(text: str, lang: str = "en", task_id: str | None = None, *, cpu_only_reason=None) -> Path:
     text = text.strip()
     if not text:
@@ -438,6 +463,9 @@ def synthesize(text: str, lang: str = "en", task_id: str | None = None, *, cpu_o
             TASKS.start(task_id, "tts", engine=FAST_TTS_MODELS[lang])
         report = FAST_TTS.synthesize(text, lang, output, check=lambda: TASKS.check(task_id),
                                      voice=skills.voice_for(task_id) if lang == "en" else None)
+        semitones = skills.pitch_for(task_id)
+        if semitones:
+            shift_pitch(output, semitones, task_id)
         if task_id:
             TASKS.start(task_id, "tts", engine=report["engine"], metrics=report)
     elif TTS_BACKEND != "omnivoice":

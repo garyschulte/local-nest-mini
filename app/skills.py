@@ -48,9 +48,14 @@ _SPEAKER = contextvars.ContextVar("speaker", default=None)
 _SKILL_TASKS = OrderedDict()  # task ids whose reply came from a skill, newest last
 _SKILL_TASKS_KEPT = 256
 
-# Pocket voice for skill replies and alarms, so they sound different from the
-# language model (Alba). Empty or "alba" speaks everything in one voice.
-VOICE = os.environ.get("SKILL_VOICE", "marius").strip().lower()
+# Skill replies and alarms sound different from the language model, so you can
+# tell by ear which one answered: the same voice (SKILL_VOICE, default Alba,
+# the model's) shifted by SKILL_PITCH semitones. Negative is lower; 0 is off.
+VOICE = os.environ.get("SKILL_VOICE", "alba").strip().lower()
+try:
+    PITCH = float(os.environ.get("SKILL_PITCH", "-3"))
+except ValueError:
+    PITCH = -3.0
 
 
 def mark_skill_turn(task_id) -> None:
@@ -60,6 +65,15 @@ def mark_skill_turn(task_id) -> None:
         _SKILL_TASKS.move_to_end(task_id)
         while len(_SKILL_TASKS) > _SKILL_TASKS_KEPT:
             _SKILL_TASKS.popitem(last=False)
+
+
+def is_skill_turn(task_id) -> bool:
+    return bool(task_id) and task_id in _SKILL_TASKS
+
+
+def pitch_for(task_id) -> float:
+    """Semitones to shift a task's speech by: PITCH for skill replies, else 0."""
+    return PITCH if is_skill_turn(task_id) else 0.0
 
 
 def voice_for(task_id):

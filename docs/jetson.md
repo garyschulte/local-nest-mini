@@ -716,16 +716,20 @@ model.
 
 ### Which voice is answering
 
-Skill replies and alarms are spoken in a second Pocket voice, `SKILL_VOICE`
-(default `marius`). The model keeps Alba. So you can tell by ear whether a
-command was understood as a command or went to the model.
+Skill replies and alarms are spoken in the model's own voice (Alba), lowered
+by `SKILL_PITCH` semitones (default 3 lower). So you can tell by ear whether a
+command was understood as a command or went to the model. The speed is
+unchanged: ffmpeg resamples the speech to lower it, then restores the tempo.
+If the shift fails, the unshifted speech is played and `pitch_shift_failed` is
+logged.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `SKILL_VOICE` | `marius` | Pocket voice for skills and alarms; `alba` or empty for one voice throughout |
+| `SKILL_PITCH` | `-3` | semitones; negative is lower, `0` turns it off. Beyond about ±5 it starts to sound processed |
+| `SKILL_VOICE` | `alba` | a different Pocket voice for skills instead, e.g. `marius` (combines with the pitch) |
 
-The voice file is downloaded with the other TTS models; rerun the download to
-fetch it on an existing install. Only missing files are fetched:
+To use another Pocket voice, fetch it with the TTS models (only missing files
+are downloaded):
 
 ```sh
 docker run --rm -v "$PWD:/repo" localhost/local-nest-mini:jetson \
@@ -734,8 +738,9 @@ docker run --rm -v "$PWD:/repo" localhost/local-nest-mini:jetson \
 
 `FAST_TTS_EXTRA_VOICES` (comma list, default `marius`) chooses which extra
 voices it fetches. The other Pocket voices include `javert`, `jean`,
-`fantine`, `cosette`, `eponine` and `azelma`. If the file is missing, skills
-quietly use Alba. The task's `tts` engine in the monitor names the voice used.
+`fantine`, `cosette`, `eponine` and `azelma`. If a voice file is missing,
+skills quietly use Alba. The task's `tts` engine in the monitor names the
+voice used.
 
 ### Voice commands (skills)
 
