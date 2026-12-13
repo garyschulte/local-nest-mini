@@ -162,6 +162,23 @@ class SkillTests(unittest.TestCase):
         self.assertEqual(spoken, [reply])
         self.assertIn("starting now", reply)
 
+    def test_stop_after_the_wake_word_silenced_the_alarm_cancels_nothing_else(self):
+        self.say("set a timer for 10 minutes called pasta")
+        task_id = TASKS.create()["id"]
+        self.store._ringing[task_id] = timers.Timer("x", "timer", "bread", 60, 0)
+        self.assertEqual(self.store.silence(), 1)  # what the wake word does
+        self.store._ringing.clear()
+        for phrase in ("stop the timer", "stop", "silence the alarm", "cancel the timer"):
+            with self.subTest(phrase=phrase):
+                self.assertEqual(self.say(phrase), "Okay.")
+                self.assertEqual([t.name for t in self.store.active()], ["pasta"])
+        # Naming a timer is explicit, so it still cancels.
+        self.assertEqual(self.say("cancel the pasta timer"), "Okay, I've cancelled pasta.")
+        # Once the moment has passed, normal behaviour returns.
+        self.say("set a timer for 10 minutes called rice")
+        self.clock.now += timers.JUST_SILENCED_SECONDS + 1
+        self.assertEqual(self.say("stop the timer"), "Okay, I've cancelled rice.")
+
     def test_refuses_when_cast_is_off(self):
         with patch.object(player, "ENABLED", False):
             self.assertIn("Cast playback is turned off", self.say("set a timer for 5 minutes"))

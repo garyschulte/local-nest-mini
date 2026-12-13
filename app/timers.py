@@ -46,6 +46,10 @@ TIMER_GRACE_SECONDS = float(os.environ.get("TIMER_GRACE_SECONDS", "300"))
 TIMER_SPEAKERS = os.environ.get("TIMER_SPEAKERS", "all").strip()
 MAX_SECONDS = 24 * 3600
 PENDING_SECONDS = 60  # how long "For how long?" waits for an answer
+# The wake word silences a ringing alarm before the user finishes saying
+# "stop". For this long afterwards, stop-style phrases only acknowledge it and
+# never cancel some other running timer.
+JUST_SILENCED_SECONDS = 30
 SAMPLE_RATE = 24000
 
 
@@ -171,6 +175,7 @@ class Timers:
         self._timers = []
         self._ringing = {}           # task id -> Timer
         self._pending = None         # (name, expires) after "set a timer"
+        self._silenced_at = None     # clock() of the last silenced alarm
         self._cond = threading.Condition()
         self._thread = None
         self._stopping = False
@@ -256,11 +261,18 @@ class Timers:
     def silence(self) -> int:
         with self._cond:
             tasks = list(self._ringing)
+            if tasks:
+                self._silenced_at = self.clock()
         for task_id in tasks:
             TASKS.cancel(task_id)
         if tasks:
             log("alarm_silenced", count=len(tasks))
         return len(tasks)
+
+    def just_silenced(self) -> bool:
+        with self._cond:
+            stamp = self._silenced_at
+        return stamp is not None and self.clock() - stamp <= JUST_SILENCED_SECONDS
 
     # Scheduling
     def take_due(self, now=None) -> list:
@@ -350,6 +362,9 @@ class Timers:
 def render_alarm(speech: Path, seconds: float) -> Path:
     """Beeps, the spoken line and a pause, looped to fill `seconds`.
 
+    The 2.5 s pause is deliberate: it is the quiet window in which the speaker
+    can hear "Hey Google" over its own alarm.
+
     ffmpeg 4.2 (Ubuntu 20.04) lacks the `d` option on anullsrc, so input
     durations are set with -t instead.
     """
@@ -360,7 +375,7 @@ def render_alarm(speech: Path, seconds: float) -> Path:
     beeps = (f"aevalsrc=0.35*sin(2*PI*880*t)*lt(mod(t\\,0.32)\\,0.2):s={SAMPLE_RATE}")
     _ffmpeg(["-f", "lavfi", "-t", "0.96", "-i", beeps,
              "-i", str(speech),
-             "-f", "lavfi", "-t", "1.2", "-i", f"anullsrc=r={SAMPLE_RATE}:cl=mono",
+             "-f", "lavfi", "-t", "2.5", "-i", f"anullsrc=r={SAMPLE_RATE}:cl=mono",
              "-filter_complex",
              f"[0:a]{fmt}[b];[1:a]aresample={SAMPLE_RATE},{fmt}[s];[2:a]{fmt}[z];"
              "[b][s][z]concat=n=3:v=0:a=1[out]",
@@ -469,7 +484,7 @@ def _reminder_skill(match, text):
               r"|shut up|enough|that's enough",
               record=False)
 def _stop_skill(match, text):
-    if TIMERS.silence():
+    if TIMERS.silence() or TIMERS.just_silenced():
         return "Okay."
     spoken = skills.normalize(text)
     # Nothing ringing: "stop the timer" with one running means cancel it.
@@ -498,6 +513,10 @@ def _cancel_skill(match, text):
     if ringing and (not name or any(name in timer.name or (timer.name and timer.name in name)
                                     for timer in ringing)):
         TIMERS.silence()
+        return "Okay."
+    # The wake word already silenced an alarm; an unnamed "cancel the timer"
+    # means that one, not whichever other timer happens to be running.
+    if not name and TIMERS.just_silenced():
         return "Okay."
     timers = TIMERS.active()
     if not timers:

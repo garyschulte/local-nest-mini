@@ -636,6 +636,16 @@ number 2 timer is done.") are looped into one clip and cast to every speaker in
 thirty seconds. "Stop" with nothing ringing just answers "Okay"; "stop the
 timer" with exactly one running cancels it.
 
+**Saying "Hey Google" silences a ringing alarm**, as soon as the speaker starts
+streaming your voice. That is not just convenience: `nest-s3` decides you have
+finished speaking by listening for quiet, so with an alarm beeping in the room
+it would wait out the full `S3_MAX_UTTERANCE` (12 s) and hand Whisper a clip
+full of beeps. Silenced, the turn ends promptly and "stop" is heard cleanly.
+Any request silences it, not only "stop". For the next 30 seconds, stop-style
+phrases just say "Okay" — they will not cancel some other running timer. Each
+loop of the alarm also ends in a 2.5 s pause, a quiet window in which the
+speaker can hear its wake word.
+
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `TIMER_ALARM_SECONDS` | 120 | how long a timer rings |

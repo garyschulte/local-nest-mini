@@ -13,6 +13,9 @@ from app import s3_server
 from app.control import AssistantControl
 from app.native import _field, _frame, _frames, _fields
 
+# The real function; asyncSetUp stubs the module attribute for transport tests.
+REAL_SILENCE_ALARMS = s3_server._silence_alarms
+
 
 class S3TransportTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -25,6 +28,9 @@ class S3TransportTest(unittest.IsolatedAsyncioTestCase):
             patch.object(s3_server, "log"),
             patch.object(s3_server, "_finish_output"),
             patch.object(s3_server, "CONTROL", self.control),
+            # Voice turns also ask the assistant to silence alarms; transport
+            # tests that fake the assistant expect only their own requests.
+            patch.object(s3_server, "_silence_alarms"),
         ]
         for patcher in self.patchers:
             patcher.start()
@@ -150,6 +156,32 @@ class S3TransportTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body, reply)
         self.assertEqual(trailers[b"grpc-status"], b"0")
         query.assert_not_called()
+
+    async def test_first_voice_audio_silences_ringing_alarms_once(self):
+        initial = _frame(_field(1, b"assistant"))
+        audio = _frame(_field(293101, _field(1, b"fLaC" + bytes(16))))
+        with patch.object(s3_server, "_silence_alarms") as silence, \
+                patch.object(s3_server, "_run_query", return_value=("test", b"reply", {})):
+            self.client.send_data(1, initial + self.wake + audio + audio + _frame(_field(3, 1)))
+            self.writer.write(self.client.data_to_send())
+            await self.read_response()
+            await asyncio.sleep(0.05)
+        silence.assert_called_once()
+
+    async def test_settings_streams_never_silence_alarms(self):
+        with patch.object(s3_server, "_silence_alarms") as silence:
+            self.client.send_data(1, _frame(_field(1, b"assistant-settings")) + _frame(_field(4, 0)))
+            self.writer.write(self.client.data_to_send())
+            await asyncio.sleep(0.1)
+        silence.assert_not_called()
+
+    def test_silencing_failure_never_breaks_a_voice_turn(self):
+        with patch.object(s3_server, "_assistant", side_effect=OSError("assistant down")):
+            REAL_SILENCE_ALARMS("flow")  # must not raise
+        with patch.object(s3_server, "_assistant", return_value={"silenced": 1}) as call:
+            REAL_SILENCE_ALARMS("flow")
+        self.assertEqual(call.call_args.args[0], "/timers/stop")
+        self.assertEqual(call.call_args.kwargs["timeout"], 2)
 
     async def test_model_failure_returns_grpc_error(self):
         request = self.wake + _frame(_field(293101, _field(1, b"fLaC" + bytes(16))))

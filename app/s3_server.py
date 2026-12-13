@@ -167,7 +167,25 @@ def _reply_lang(text):
     return "ru" if _has_cyrillic(text) else "en"
 
 
-def _assistant(path, body, content_type, task_id=None):
+def _silence_alarms(flow_id):
+    """A voice turn has started: stop any ringing timer alarm.
+
+    The endpointer decides the user has finished by listening for quiet, so a
+    beeping alarm keeps the turn open until S3_MAX_UTTERANCE and buries the
+    words in noise. Silencing on the wake word, as commercial speakers do, lets
+    the following "stop" (or any other request) be heard cleanly.
+    """
+    try:
+        # Short timeout: this is a courtesy, and must not tie up a thread.
+        result = _assistant("/timers/stop", b"{}", "application/json", timeout=2)
+    except Exception as exc:  # Never let this affect the voice turn itself.
+        log("alarm_silence_failed", flow=flow_id, error=str(exc)[-200:])
+        return
+    if result.get("silenced"):
+        log("alarm_silenced_by_wake_word", flow=flow_id, count=result["silenced"])
+
+
+def _assistant(path, body, content_type, task_id=None, timeout=300):
     if task_id:
         separator = "&" if "?" in path else "?"
         path = f"{path}{separator}task_id={urllib.parse.quote(task_id)}"
@@ -178,7 +196,7 @@ def _assistant(path, body, content_type, task_id=None):
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=300) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.loads(response.read() or b"{}")
     except urllib.error.HTTPError as exc:
         detail = json.loads(exc.read(16384) or b"{}").get("error", str(exc))
@@ -432,6 +450,10 @@ class Server:
                             if any(field == 293101 for fields in frames for field, wire, value in fields):
                                 state.endpoint_task = asyncio.create_task(
                                     self.endpoint(conn, writer, state, window))
+                                # First microphone audio of a voice turn (not a
+                                # settings stream): quiet any alarm right away.
+                                asyncio.get_running_loop().run_in_executor(
+                                    None, _silence_alarms, state.flow_id)
                         if not state.recognition_initialized:
                             for fields in frames:
                                 if (1, 2, b"assistant") in fields:
