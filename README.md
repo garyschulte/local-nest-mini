@@ -10,6 +10,15 @@ local-infra; `local-nest-mini.service` requires `local-infra-gateway.service`.
 
 A Nest Mini answered by this PC instead of Google. Nothing is forwarded to Google.
 
+> **Branch `jetson-l4t`.** This branch adds a standalone Docker deployment for an
+> NVIDIA Jetson (JetPack 5 / CUDA 11.4), tested on an AGX Xavier 32 GB against a
+> Nest **Audio**: `Containerfile.jetson`, `compose.jetson.yml`, GPU transcription
+> via a resident whisper-server, and a template-capture profile. It replaces the
+> ARP/NDP helper with router-side DNS plus host `iptables` rules. See
+> **[docs/jetson.md](docs/jetson.md)** for setup, the host prerequisites that
+> live outside this repo, and troubleshooting. The sections below describe the
+> original local-infra/Podman deployment.
+
 ```
 Nest Mini
   │  DNS + ARP/NDP redirected to the PC (nest_network_helper.py)

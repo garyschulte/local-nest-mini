@@ -1,8 +1,11 @@
 # Running on an NVIDIA Jetson (JetPack 5)
 
-Tested target: AGX Xavier 32 GB, L4T R35 / JetPack 5, CUDA 11.4, Ubuntu 20.04.
+Tested target: AGX Xavier 32 GB, L4T R35 / JetPack 5, CUDA 11.4, Ubuntu 20.04,
+against a Nest Audio (cast firmware 3.78.540761).
+
 `Containerfile.jetson` builds on NVIDIA's `l4t-cuda:11.4.19` images and
-`compose.jetson.yml` runs the stack without local-infra or the ARP/DNS helper.
+`compose.jetson.yml` runs the stack standalone: no local-infra, and no ARP/DNS
+network helper, because the router does the DNS redirection.
 
 ## What the image contains
 
@@ -13,27 +16,162 @@ Tested target: AGX Xavier 32 GB, L4T R35 / JetPack 5, CUDA 11.4, Ubuntu 20.04.
   bumping it, because newer ggml may need CUDA 12 headers.
 - Transcription goes to the resident `whisper-server` (the `nest-stt` service),
   which keeps the model on the GPU. A fresh GPU process costs about 4 s of
-  CUDA set-up per request on a Xavier, more than the transcription itself. If
-  `nest-stt` is down, the assistant falls back to the CPU `whisper-cli`.
-  Decoding is greedy (`STT_BEAM_SIZE=1`, `STT_BEST_OF=1`); whisper-cli's
-  default 5-wide beam search does five times the decoder work.
+  CUDA set-up per request, more than the transcription itself. If `nest-stt` is
+  down, the assistant falls back to the CPU `whisper-cli`. Decoding is greedy
+  (`STT_BEAM_SIZE=1`, `STT_BEST_OF=1`); whisper-cli's default 5-wide beam
+  search does five times the decoder work for no useful gain on short commands.
 - Silero/Pocket TTS on CPU torch 2.11.0+cpu (aarch64 wheel), run through
   `/usr/local/bin/fast-tts-python`. That wrapper preloads sentencepiece's
   libgomp to avoid a glibc 2.31 static-TLS failure on aarch64.
 
-## Prerequisites on the Jetson
+## Host prerequisites outside this project
 
-- Docker with the NVIDIA container runtime (part of JetPack), and the
-  `docker compose` plugin.
-- The language model runs separately, e.g. Ollama on the host. The containers
-  use host networking, so `http://127.0.0.1:11434/v1` reaches it.
-- Router: DNS for the Nest's Google hostnames points at the Jetson, and the
-  Nest is blocked from the WAN by MAC address, so IPv6 is covered too.
+Five things must be true on the network and on the Jetson before any of this
+works. None of them live in this repo, and each one produces a confusing
+failure when missing. See [Troubleshooting](#troubleshooting) for the symptoms.
+
+Throughout, substitute your own values:
+
+```sh
+NEST_MAC=aa:bb:cc:dd:ee:ff      # the speaker's MAC
+NEST_IP=192.168.8.174           # the speaker's address
+JETSON_IP=192.168.8.245         # this host
+```
+
+### 1. DNS: point the Nest's Google lookups at the Jetson
+
+The speaker must resolve Google hostnames to the Jetson. This setup uses
+AdGuard Home on a GL.iNet router, with rewrites for `google.com`,
+`googleapis.com` and `gstatic.com`, plus AAAA blocked so it cannot bypass them
+over IPv6.
+
+**Scope the rewrites to the Nest as a client.** If they apply globally, the
+Jetson resolves the same names to itself, and both the S3 relay and the
+passthrough tunnels connect back to the Jetson in a loop. Verify from the
+Jetson that it still sees the real addresses:
+
+```sh
+dig +short assistant-s3-pa.googleapis.com play.googleapis.com
+```
+
+Those must be real Google addresses, never `$JETSON_IP`.
+
+### 2. Block the Nest from the WAN, by MAC
+
+The speaker must not reach Google directly, or it bypasses everything here and
+may take a firmware update that closes the eMudhra hole permanently. On the
+router (LuCI → Network → Firewall → Traffic Rules), reject lan→wan.
+
+**Match on MAC, not IP.** A source-IPv4 rule leaves IPv6 open, and the Nest
+will happily use it — that was the original failure here.
+
+### 3. Redirect the Nest's 443/80 to the proxy ports
+
+The speaker connects to ports 443 and 80. The proxy listens on 18445 and 18081.
+On the Jetson:
+
+```sh
+for mac in $NEST_MAC; do
+  sudo iptables -t nat -A PREROUTING -m mac --mac-source $mac -p tcp --dport 443 -j REDIRECT --to-ports 18445
+  sudo iptables -t nat -A PREROUTING -m mac --mac-source $mac -p tcp --dport 80  -j REDIRECT --to-ports 18081
+done
+sudo iptables -t nat -S PREROUTING | grep -i "$NEST_MAC"
+```
+
+MAC matching works because the Nest and the Jetson share a layer-2 segment; it
+would not survive a router hop. Matching on MAC rather than IP means a DHCP
+change does not break the setup.
+
+These rules do not survive a reboot. Persist them with `iptables-persistent`
+(`sudo netfilter-persistent save`) or a systemd unit. Re-running `-A` adds
+duplicates, so check before re-adding.
+
+REDIRECT delivers to the Jetson's LAN address, not loopback, so the proxy must
+listen beyond loopback. `compose.jetson.yml` sets `PROXY_LISTEN_HOST=0.0.0.0`
+for this; the default in `start-proxy.sh` stays `127.0.0.1` for the original
+network-helper setup. Ports 18445 and 18081 are therefore reachable from the
+whole LAN. They only answer locally or refuse, but firewall them to the Nest if
+other devices on the network are untrusted.
+
+### 4. Serve NTP from the Jetson
+
+**A Nest with no WAN access has no clock.** There is no battery-backed RTC, so
+on every boot it has no time until NTP succeeds. It resolves `time.google.com`,
+which the AdGuard rewrite points at the Jetson, and sends NTPv3 there. With
+nothing listening on UDP 123 it never gets a clock, every certificate falls
+outside its validity window, and *every* TLS handshake fails with
+`certificate_unknown` — including ones that worked minutes earlier.
+
+```sh
+sudo apt install chrony
+grep -nE '^port|^allow|^local' /etc/chrony/chrony.conf   # remove any "port 0"
+printf 'allow 192.168.8.0/24\nlocal stratum 10\n' | sudo tee -a /etc/chrony/chrony.conf
+sudo systemctl restart chrony
+sudo ss -lunp | grep :123        # want 0.0.0.0:123, not 127.0.0.1:123
+chronyc tracking | head -3
+date -u                          # the Jetson's own clock must be correct
+```
+
+`local stratum 10` is required: without it chrony refuses to serve clients
+until it has synced upstream itself.
+
+Confirm the speaker is being answered:
+
+```sh
+sudo tcpdump -ni any "udp port 123 and host $NEST_IP"
+```
+
+You want `Server` replies, not just `Client` requests. Note the consequence:
+the speaker now depends on the Jetson for time permanently, so if the Jetson is
+down when the speaker boots, the speaker will not work at all.
+
+### 5. Ollama
+
+The language model runs on the host, not in a container. The containers use
+host networking, so `http://127.0.0.1:11434/v1` reaches it.
+
+Run it as a systemd unit under the account that owns `~/.ollama`, or it will
+not find your models:
+
+```ini
+[Unit]
+Description=Ollama
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=YOURUSER
+Group=YOURUSER
+SupplementaryGroups=video render
+ExecStart=/usr/local/bin/ollama serve
+Environment="HOME=/home/YOURUSER"
+Environment="OLLAMA_HOST=127.0.0.1:11434"
+Environment="OLLAMA_KEEP_ALIVE=-1"
+Environment="OLLAMA_MAX_LOADED_MODELS=1"
+Environment="OLLAMA_NUM_PARALLEL=1"
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`OLLAMA_KEEP_ALIVE=-1` matters: a cold load costs 20–45 s on a Xavier.
+`video`/`render` give access to the integrated GPU. Confirm with `ollama ps`
+showing `100% GPU` and `UNTIL Forever`.
+
+Also set the Jetson to maximum performance at boot, since neither setting
+survives a reboot:
+
+```sh
+sudo nvpmodel -m 0 && sudo jetson_clocks
+```
 
 ## Setup
 
 Run everything from the repo root. `compose.jetson.yml` mounts `./.env`,
-`./data`, `./proxy-config` and `./models/...` relative to its own directory:
+`./data`, `./proxy-config` and `./models/...` relative to its own directory, so
+these paths are not optional:
 
 ```
 local-nest-mini/
@@ -80,20 +218,8 @@ PLAYER_ENABLED=0
 ASSISTANT_LANG=en
 TTS_BACKEND=silero_pocket
 OUTPUT_MODE=native
+FAST_TTS_THREADS=3
 ```
-
-Redirect the Nest's HTTPS/HTTP to the proxy ports (Nest address only):
-
-```sh
-sudo iptables -t nat -A PREROUTING -s 192.168.8.174 -p tcp --dport 443 -j REDIRECT --to-ports 18445
-sudo iptables -t nat -A PREROUTING -s 192.168.8.174 -p tcp --dport 80  -j REDIRECT --to-ports 18081
-```
-
-These rules do not survive a reboot. Persist them with `iptables-persistent`
-or a systemd unit. REDIRECT delivers to the Jetson's LAN address, so the proxy
-listens on `0.0.0.0` (`PROXY_LISTEN_HOST` in the compose file). Ports 18445 and
-18081 are therefore reachable from the LAN too; they only answer locally or
-refuse, but firewall them to the Nest if other devices are untrusted.
 
 ## Run
 
@@ -102,24 +228,37 @@ docker compose -f compose.jetson.yml up -d
 docker compose -f compose.jetson.yml logs -f
 ```
 
-`nest-s3` needs `data/native-template.bin`, a captured native reply from your
-own Nest (see [Capture the reply template](#capture-the-reply-template)). Without
-it `nest-assistant` reports unhealthy (`/health` → `native_template: false`) and
-`nest-s3`/`nest-proxy` don't start. Monitor: `http://<jetson>:53412`. It has no authentication and is
-exposed on the LAN; set `MONITOR_HOST: 127.0.0.1` in the compose file to keep
-it local.
+Services, all on host networking:
 
-`nest-stt` logs `whisper-server ready and warm` after loading the model and
-running one warm-up transcription. Test it directly:
+| Service | Port | Role |
+| --- | --- | --- |
+| `nest-stt` | 127.0.0.1:8178 | resident whisper-server on the GPU |
+| `nest-assistant` | 8099, monitor 53412 | STT → LLM → TTS pipeline |
+| `nest-s3` | 127.0.0.1:18444 | Assistant gRPC endpoint, builds native replies |
+| `nest-proxy` | 18445, 18081 | mitmproxy with the forged chain |
+
+`nest-s3` needs `data/native-template.bin`, a captured reply from your own Nest
+(see [Capture the reply template](#capture-the-reply-template)). Without it
+`nest-assistant` reports unhealthy (`/health` → `native_template: false`) and
+`nest-s3`/`nest-proxy` never start.
+
+The monitor at `http://<jetson>:53412` shows per-stage timings and history. It
+has **no authentication** and is exposed on the LAN; set
+`MONITOR_HOST: 127.0.0.1` in the compose file and use an SSH tunnel if that
+matters. Its microphone test needs HTTPS or `localhost`, so it only works
+through the tunnel.
+
+Test the pipeline without the Nest:
 
 ```sh
-curl -s localhost:8178/inference -F file=@data/jfk.wav -F response_format=json
-time curl -s --data-binary @data/jfk.wav 'localhost:8099/transcribe?lang=en'
+curl -s localhost:8099/health | jq .checks
+curl -s -H 'Expect:' --data-binary @data/jfk.wav 'localhost:8099/transcribe?lang=en'
+curl -s localhost:8099/process -H 'content-type: application/json' -d '{"input":"What is the capital of France?"}'
+curl -s localhost:8099/answer  -H 'content-type: application/json' -d '{"text":"Tell me a short joke","lang":"en"}'
 ```
 
-`tegrastats` on the host shows GPU (GR3D) load during a request. If
-`nest-stt` is down, `nest-assistant` logs `whisper_server_failed` and uses the
-CPU `whisper-cli`.
+The `-H 'Expect:'` is not optional for uploads — see
+[Troubleshooting](#troubleshooting).
 
 ## Capture the reply template
 
@@ -127,49 +266,48 @@ The Nest only plays replies that look exactly like Google's: an HTTP/2 gRPC
 stream of protobuf frames carrying conversation state and arbitration data
 besides the audio. `app/native.py` builds each local reply from one real
 captured Google reply, `data/native-template.bin`, replacing only the audio.
-It comes from your own device and account, so it is not in the repo.
+It comes from your own device and account, so it is not in the repo and is
+written mode 0600.
+
+### What reaches Google during capture
 
 Capture mode sets `ALLOW_GOOGLE_UPSTREAM=1` on the proxy, because the Nest will
 not start a voice turn until its control plane works. A narrower allowlist was
 tried first and failed: the Nest retries `play.googleapis.com` and
 `homeplatformmesh-pa.googleapis.com` indefinitely and never opens the Assistant
 stream. Both pin their certificates and reject the forged chain, so they are
-listed in `PASSTHROUGH_HOSTS` and tunnelled as raw TCP, never decrypted.
+listed in `PASSTHROUGH_HOSTS` and tunnelled as raw TCP — never decrypted, so
+the speaker validates genuine Google certificates.
 
 Still blocked during capture, by `BLOCK_HOSTS` and the firmware path rules in
 `nest_relay.py`: `dl.google.com`, `ota.googlezip.net`, `redirector.gvt1.com`,
-`update.googleapis.com`, any path with `/edgedl/`, `/ota/` or `/service/update2`,
-and anything ending `.zip`, `.bin`, `.img` or `.crx`. Check
-`eureka_info` reports `has_update: false` before starting, and keep the window
-short. The Nest keeps its WAN block throughout; the Jetson makes the Google
-connections on its behalf. During capture the Nest still speaks the local
-answer, because the relay swaps Google's audio for the assistant's.
+`update.googleapis.com`, any path containing `/edgedl/`, `/ota/` or
+`/service/update2`, and anything ending `.zip`, `.bin`, `.img` or `.crx`.
 
-The Jetson must resolve Google hostnames to real Google addresses, or the relay
-and the tunnels connect back to the Jetson itself. Scope the AdGuard rewrites to
-the Nest as a client and check from the Jetson:
+The passthrough tunnels are opaque by design, so check
+`curl -s http://$NEST_IP:8008/setup/eureka_info | jq .has_update` reports
+`false` before starting, and keep the window to a single question. The Nest
+keeps its WAN block throughout; the Jetson makes the Google connections on its
+behalf.
 
-```sh
-dig +short assistant-s3-pa.googleapis.com play.googleapis.com
-```
+During capture the Nest still speaks the **local** answer, because the relay
+swaps Google's audio for the assistant's. Hearing your own voice is the
+end-to-end confirmation.
 
-A Nest with no WAN access also has no clock: it has no battery-backed RTC, and
-it resolves `time.google.com`, which the AdGuard rewrite points at the Jetson.
-Without a local NTP server every TLS handshake fails with
-`certificate_unknown`, because each certificate falls outside its validity
-window. Run chrony on the Jetson with `allow <lan>/24` and `local stratum 10`
-(the second line is required, or chrony will not serve clients until it has
-synced upstream itself).
+### Running it
 
 ```sh
 docker compose -f compose.jetson.yml stop nest-s3 nest-proxy
 docker compose -f compose.jetson.yml --profile capture up -d \
   nest-stt nest-assistant nest-s3-capture nest-proxy-capture
-docker compose -f compose.jetson.yml logs -f nest-s3-capture nest-proxy-capture
+docker compose -f compose.jetson.yml logs -f --tail 5 \
+  nest-s3-capture nest-proxy-capture | grep '"kind"' | grep -v generate_204
 ```
 
-Ask the Nest a question that gets a spoken answer ("Hey Google, what is the
-capital of France?"). `nest-s3-capture` logs `s3_request` and `s3_response`.
+Ask one question that gets a spoken answer. The expected sequence is
+`passthrough` for the pinned hosts, then `s3_local_route`, `s3_request`,
+`s3_upload_complete`, `s3_segments`, `s3_response`.
+
 Then install the template and return to offline mode:
 
 ```sh
@@ -177,10 +315,166 @@ docker compose -f compose.jetson.yml exec nest-assistant python -m app.capture_t
 docker compose -f compose.jetson.yml exec nest-assistant python -m app.capture_template
 docker compose -f compose.jetson.yml --profile capture stop nest-s3-capture nest-proxy-capture
 docker compose -f compose.jetson.yml up -d
+curl -s localhost:8099/health | jq .ok      # true
 ```
 
-`app.capture_template` picks the newest saved reply that contains speech and
-that `build_response` accepts, and copies it to `data/native-template.bin`
-(mode 0600). Setup and control streams have no audio and are skipped. If
-`nest-proxy-capture` logs `upstream_blocked` for a host the Nest needs to get
-an answer, add exactly that host/path to `UPSTREAM_ALLOW` and retry.
+`app.capture_template` picks the newest saved reply from `data/streams/` that
+contains speech and that `build_response` accepts. Setup and control streams
+have no audio and are skipped. `--list` shows candidates without installing;
+`--force` replaces an existing template.
+
+If the Nest stalls on a host that is still blocked, the proxy logs
+`upstream_blocked` with the exact host and path. If it fails the handshake for
+a host, add that host to `PASSTHROUGH_HOSTS` and retry.
+
+## Measured performance (AGX Xavier 32 GB)
+
+Per voice turn, `gemma4:e4b` loaded and warm:
+
+| Stage | Time | Notes |
+| --- | --- | --- |
+| STT (3 s command) | ~0.67 s | ~0.2 s ffmpeg + warm GPU whisper-server |
+| LLM | ~1.9 s | ~0.5 s generation at ~18 tok/s; rest is Ollama overhead and history |
+| TTS | ~2.5 s | Pocket TTS, ~0.8 s per second of audio |
+
+STT was 8 s before the resident server; a cold `whisper-cuda` process spends
+~1.7 s on CUDA context setup and ~2.3 s on first-run cuBLAS/kernel load, which
+is why it was slower than CPU.
+
+Model selection, measured with `host/bench-ollama.sh`: `gemma4:e4b` is the best
+capability/latency trade-off. `gemma4:e2b-it-q8_0` is ~0.5 s faster per answer
+and noticeably less capable. `gemma4:26b` generates nearly as fast (15 tok/s)
+but needs ~17 GB of the shared 32 GB and has slow first-turn prefill.
+
+TTS does not scale with threads: Pocket keeps about 2 cores busy regardless, so
+`FAST_TTS_THREADS=6` gains ~3% over 2. Use 3 and leave cores for ffmpeg and
+whisper. The real win available here is streaming the reply sentence-by-sentence
+(`LLM_STREAMING=1`), which cuts time-to-first-word rather than total time.
+
+Tell the model to answer in one or two sentences — fewer tokens is the largest
+single speed lever, since both LLM and TTS cost scale with reply length.
+
+## Troubleshooting
+
+### The Nest says "can't connect to the internet"
+
+Proxy logs show `tls_rejected` with `certificate unknown` for
+`connectivitycheck.gstatic.com`.
+
+Almost always **the speaker has no clock** — see
+[prerequisite 4](#4-serve-ntp-from-the-jetson). Check `uptime` in
+`eureka_info`: a recent reboot plus blocked NTP means no valid time, so every
+certificate is outside its validity window.
+
+Before blaming the certificate, confirm it actually changed. Dump the leaf from
+a known-good proxy and the failing one and diff them:
+
+```sh
+dump() { openssl s_client -connect "$1" -servername connectivitycheck.gstatic.com </dev/null 2>/dev/null | openssl x509 -noout -text; }
+```
+
+If only serial, validity dates and signature differ, the certificate is not the
+variable. The full chain needs `-showcerts` or
+`sed -n '/Certificate chain/,/^---/p'`; grepping for `subject=`/`issuer=` shows
+only the leaf. A correct chain has four entries, with `EM OV TLS CA - G3C`
+issued by `AAA Certificate Services` first (the `--emudhra-old` ordering).
+
+Other causes, in order of likelihood:
+
+- **`nest-proxy` is not running.** Without a template it never starts. Use the
+  capture profile.
+- **The proxy is on `127.0.0.1`.** `sudo ss -ltnp | grep 18445` must show
+  `0.0.0.0`. Rebuild if `start-proxy.sh` predates `PROXY_LISTEN_HOST`.
+- **Traffic is not arriving.** `sudo iptables -t nat -L PREROUTING -v -n` —
+  the REDIRECT packet counters must climb. If they stay at zero, DNS is
+  pointing somewhere else.
+
+### The Nest says "there was a glitch, try again in a few seconds"
+
+Different failure, and a sign the certificate path now works. The speaker is
+reaching the proxy but cannot complete its control plane. Look for
+`tls_rejected` with `unknown ca` on hosts other than the Assistant:
+
+```sh
+docker compose -f compose.jetson.yml logs --tail 120 nest-proxy-capture | grep '"kind"' | grep -v generate_204
+```
+
+`play.googleapis.com` and `homeplatformmesh-pa.googleapis.com` pin their
+certificates. They need to be in `PASSTHROUGH_HOSTS` with
+`ALLOW_GOOGLE_UPSTREAM=1`. Any other host that fails the same way goes in the
+same list.
+
+A tight loop of `generate_204` every ~3 s with nothing else is the same
+symptom: the speaker is stuck re-checking connectivity instead of proceeding.
+
+### `/health` returns 503
+
+Expected until the template exists. `curl -s localhost:8099/health | jq .checks`
+should show everything `true` except `native_template`. Anything else `false`
+is a real problem. Without `-v` or `-w '%{http_code}'`, curl prints the body and
+hides the status, which makes a 503 look like success.
+
+### Every upload to port 8099 takes exactly 1 s longer than it should
+
+curl sends `Expect: 100-continue` for bodies over 1 KB and waits one second for
+a reply. The assistant uses Python's HTTP/1.0 server, which never sends one.
+Add `-H 'Expect:'` to upload tests. `nest-s3` uses urllib and is unaffected, so
+this never shows up in real voice turns.
+
+### Transcription is slow
+
+Check `nest-stt` logged `whisper-server ready and warm` and that
+`nest-assistant` is not logging `whisper_server_failed`. Confirm
+`WHISPER_SERVER_URL` is set and `WHISPER_GPU_BIN` is empty — a cold
+`whisper-cuda` process per request is slower than CPU.
+
+`tegrastats` shows GR3D load during a request. Also check `sudo nvpmodel -q`
+reports mode 0; `jetson_clocks` resets on reboot.
+
+### "WARNING: The NVIDIA Driver was not detected"
+
+A false alarm on Jetson. NVIDIA's banner script looks for `nvidia-smi` and
+`/proc/driver/nvidia`, which Tegra does not have. The real check is
+`ggml_cuda_init: found 1 CUDA devices` and `Device 0: Xavier, compute
+capability 7.2` in the `nest-stt` log. Every service prints the banner because
+they share the base image, including ones with no GPU access.
+
+### Ollama reports no models
+
+`curl -s localhost:11434/api/tags` returns `{"models":[]}`. The systemd unit is
+running as an account whose `~/.ollama` is empty. Find them with
+`sudo du -sh /usr/share/ollama/.ollama/models ~/.ollama/models`, then fix
+`User=`/`HOME=` in the unit, or set `OLLAMA_MODELS` to the right path.
+
+A 404 from the LLM means Ollama answered but does not have that model — it is
+not a networking problem. With host networking, `127.0.0.1` inside a container
+is the Jetson, unlike Docker Desktop on macOS.
+
+### The monitor is unreachable from another machine
+
+Confirm it is listening: the `nest-assistant` log says
+`monitor listening on 0.0.0.0:53412` and `sudo ss -ltnp` agrees. If curl reaches
+it but a browser does not, it is the browser: macOS Local Network permission
+(System Settings → Privacy & Security → Local Network) or an automatic upgrade
+to `https://`, which the monitor does not serve.
+
+### Pocket TTS fails to load
+
+`sentencepiece.libs/libgomp-...: cannot allocate memory in static TLS block` is
+an aarch64/glibc 2.31 problem, already worked around by the
+`/usr/local/bin/fast-tts-python` wrapper. If it appears, `FAST_TTS_PYTHON` is
+not pointing at that wrapper.
+
+`Speech models missing` means fewer than five files in `models/fast-tts`.
+Re-run the download from the repo root. A `SyntaxWarning: invalid escape
+sequence` from the Silero bundle at startup is harmless.
+
+### Everything mounts empty
+
+`compose.jetson.yml` resolves `./data`, `./models` and `./.env` relative to the
+compose file, not your working directory. Run from the repo root and keep those
+directories inside the checkout, or symlink them in. Check with:
+
+```sh
+docker compose -f compose.jetson.yml config | grep -A1 'source:'
+```
