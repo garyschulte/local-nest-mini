@@ -92,6 +92,9 @@ class ForgetSkillTest(unittest.TestCase):
         idle = patch.object(processor, "HISTORY_IDLE_SECONDS", 0)  # no idle reset mid-test
         idle.start()
         self.addCleanup(idle.stop)
+        log = patch.object(skills, "_COMMANDS", skills.deque(maxlen=10))  # a fresh command log
+        log.start()
+        self.addCleanup(log.stop)
 
     def test_forget_clears_history_without_calling_the_model(self):
         processor._history.extend([{"role": "user", "content": "hi"},
@@ -166,6 +169,40 @@ class ForgetSkillTest(unittest.TestCase):
             reply = processor.respond("how big is the context")
         self.assertIn("tokens: my instructions and one exchange.", reply)
         self.assertNotIn("window", reply)
+
+    def test_commands_are_logged_but_kept_out_of_the_conversation(self):
+        skills.register("probe_command", "volume probe", lambda m, t: "Volume fifty percent.")
+        self.addCleanup(lambda: skills._SKILLS.pop())
+        processor._history.clear()
+        with patch.object(processor, "_request_response",
+                          side_effect=AssertionError("model was called")), \
+                patch.object(processor, "_context_window", return_value=None):
+            processor.respond("Volume probe.", speaker="192.0.2.10")
+            self.assertEqual(list(processor._history), [])
+            (entry,) = skills.recent_commands()
+            self.assertEqual((entry["skill"], entry["heard"], entry["reply"], entry["speaker"]),
+                             ("probe_command", "Volume probe.", "Volume fifty percent.", "192.0.2.10"))
+            # Questions about the conversation are not commands.
+            processor.respond("how big is the context")
+            reply = processor.respond("what do you remember")
+            self.assertEqual(len(skills.recent_commands()), 1)
+        self.assertIn("you've run one command in the last hour", reply)
+
+    def test_recorded_commands_count_toward_the_history_limit(self):
+        skills._SKILLS.insert(0, ("probe_command", __import__("re").compile("volume probe"),
+                                  lambda m, t: "Done.", True))
+        self.addCleanup(lambda: skills._SKILLS.pop(0))
+        processor._history.clear()
+        with patch.object(processor, "HISTORY_LIMIT", 4), patch.object(processor, "HISTORY_KEEP", 2), \
+                patch.object(processor, "_spawn", lambda target, args: target(*args)), \
+                patch.object(processor, "_summarize", return_value="earlier commands"):
+            for _ in range(3):
+                processor.respond("volume probe")
+        self.assertEqual(len(processor._history), 2)
+        self.assertEqual(processor._summary, "earlier commands")
+
+    def test_the_model_is_told_it_cannot_act(self):
+        self.assertIn("Never claim to have set a timer", processor.SYSTEM_PROMPT)
 
     def test_reading_the_stored_summary(self):
         processor._history.extend([{"role": "user", "content": "hi"},

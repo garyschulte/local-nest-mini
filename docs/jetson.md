@@ -775,8 +775,43 @@ SKILL_MODULES=mystuff.weather
 The handler returns the words to speak, or `None` to decline so the model
 answers after all. A handler that raises is logged as `skill_failed` and the
 question falls through to the model, so a broken skill cannot break the
-speaker. Pass `record=False` to `skills.skill` when the exchange should not
-join the conversation history.
+speaker.
+
+Commands stay out of the model's conversation history, so they are never
+summarised into its long-lived memory. The system prompt tells the model that
+commands are handled without it and that it cannot act itself, so it does not
+claim to have set a timer. Pass `record=True` to `skills.skill` to add a
+skill's exchange to the history anyway.
+
+### Command history
+
+Each command that did something is kept in a separate log instead: timers,
+reminders, stopping and cancelling, volume, forget and compact. Questions such
+as "what time is it" or "how big is the context" are not logged. The log is
+held in memory only. It never reaches the model, and a restart clears it.
+
+| Say | Answer |
+| --- | --- |
+| "what was my last command" | the newest one |
+| "what were my last three commands", "my last few commands" | the newest N, newest first |
+| "what commands did I run in the last five minutes", "show me the commands from the last hour" | everything in that window |
+| "command history", "what were my last commands", "list my commands" | the last five |
+
+Each entry is read as how long ago it ran and what it did ("Two minutes ago,
+volume fifty percent."). If the command's reply was only "Okay.", what you said
+is read instead. At most ten are spoken.
+
+"What do you remember" also says how many commands ran in the last hour.
+
+```sh
+curl -s localhost:8099/commands | jq             # all, oldest first, with time, words heard, reply, speaker
+curl -s 'localhost:8099/commands?minutes=5' | jq # or ?last=3
+```
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `COMMAND_LOG_SIZE` | 100 | most entries kept |
+| `COMMAND_LOG_HOURS` | 24 | entries older than this are dropped |
 
 Loaded skills are listed at start-up and by `curl -s localhost:8099/memory | jq .skills`.
 Each use logs `skill_handled`.

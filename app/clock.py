@@ -75,21 +75,21 @@ _DATE = (r"what('s| is) (the date|today's date|the date today|today)( today)?"
          r"|(tell me )?today's date|what date is (it|today)")
 
 
-@skills.skill("time", _TIME, record=False)
+@skills.skill("time", _TIME, log=False)
 def _time(match, text):
     return f"It's {say_time(now())}."
 
 
-@skills.skill("date", _DATE, record=False)
+@skills.skill("date", _DATE, log=False)
 def _date(match, text):
     return f"Today is {say_date(now())}."
 
 
-@skills.skill("year", r"what year is it( now)?|what('s| is) the (current )?year", record=False)
+@skills.skill("year", r"what year is it( now)?|what('s| is) the (current )?year", log=False)
 def _year(match, text):
     return f"It's {say_year(now().year)}."
 
 
-@skills.skill("month", r"what month is it( now)?|what('s| is) the (current )?month", record=False)
+@skills.skill("month", r"what month is it( now)?|what('s| is) the (current )?month", log=False)
 def _month(match, text):
     return f"It's {now():%B}."

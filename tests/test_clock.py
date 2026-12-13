@@ -57,8 +57,10 @@ class ClockSkillTests(unittest.TestCase):
         self.assertEqual(self.say("What year is it?"), ("year", "It's twenty twenty six."))
         self.assertEqual(self.say("What month is it?"), ("month", "It's December."))
 
-    def test_not_kept_in_the_conversation(self):
+    def test_neither_kept_in_the_conversation_nor_logged_as_a_command(self):
+        before = len(skills.recent_commands())
         self.assertFalse(skills.handle("what time is it")[2])
+        self.assertEqual(len(skills.recent_commands()), before)
 
     def test_other_time_questions_are_left_alone(self):
         self.assertIsNone(self.say("What time is it in Tokyo?"))

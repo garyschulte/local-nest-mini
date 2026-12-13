@@ -26,7 +26,7 @@ from .omnivoice_tts import MODEL as OMNIVOICE_MODEL_NAME
 from .player import PLAYER, player_for
 from . import processor
 from .processor import history_state, remember_speaker, reset_history, respond, streaming_enabled
-from . import clock, skills, timers, volume  # noqa: F401  (clock and volume register skills)
+from . import clock, commands, skills, timers, volume  # noqa: F401  (they register skills)
 from .reply_stream import ReplyStreams
 from .omnivoice_stream import NativeStreamError, stream_lines
 from .tasks import TASKS, TaskCancelled
@@ -732,6 +732,18 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/memory":
             self._json(200, {**history_state(), "skills": skills.names()})
+            return
+        if path == "/commands":
+            # The in-memory command log, oldest first; ?minutes=5 or ?last=3 narrows it.
+            query = parse_qs(urlparse(self.path).query)
+            try:
+                minutes = float(query["minutes"][0]) if "minutes" in query else None
+                last = int(query["last"][0]) if "last" in query else None
+            except ValueError:
+                self._json(400, {"error": "minutes and last must be numbers"})
+                return
+            self._json(200, {"commands": skills.recent_commands(
+                count=last, seconds=minutes * 60 if minutes is not None else None)})
             return
         if path == "/models":
             self._json(200, {

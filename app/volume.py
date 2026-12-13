@@ -77,10 +77,9 @@ def _apply(change):
 # Anything before "volume" is allowed ("I want the volume at 40 percent"); a
 # level that does not parse declines, so "turn the volume up" falls through.
 @skills.skill("volume_set",
-              r"(?:.*? )?(?:the )?volume(?: level)?(?: to| at)? (?P<level>.+)",
-              record=False)
+              r"(?:.*? )?(?:the )?volume(?: level)?(?: to| at)? (?P<level>.+)")
 # A bare percentage is a volume command whose start was clipped ("to 65 percent").
-@skills.skill("volume_set_clipped", r"(?:to |at )?(?P<level>\S+(?: \S+)? percent)", record=False)
+@skills.skill("volume_set_clipped", r"(?:to |at )?(?P<level>\S+(?: \S+)? percent)")
 def _set(match, text):
     level = parse_level(match.group("level"))
     if level is None:
@@ -96,8 +95,7 @@ _AMOUNT = r"(?: (?P<amount>a (?:bit|little|lot)|a little bit|much))?"
               + r"|(?:turn|crank) (?:it |that |the sound |the music )?(?P<dir2>up|down)"
               + _AMOUNT.replace("amount>", "amount2>")
               + r"|(?:make it |be |speak |talk )?(?P<amount3>a (?:bit|little|lot) |a little bit |much )?"
-                r"(?P<cmp>louder|quieter|softer)",
-              record=False)
+                r"(?P<cmp>louder|quieter|softer)")
 def _step(match, text):
     groups = match.groupdict()
     up = (groups["dir"] or groups["dir2"]) == "up" or groups["cmp"] == "louder"
@@ -111,8 +109,7 @@ def _step(match, text):
 
 
 @skills.skill("volume_mute",
-              r"(?P<action>mute|unmute)(?: (?:the )?(?:speaker|volume|sound|audio))?",
-              record=False)
+              r"(?P<action>mute|unmute)(?: (?:the )?(?:speaker|volume|sound|audio))?")
 def _mute(match, text):
     muted = match.group("action") == "mute"
     return _apply(lambda speaker: (speaker.set_muted(muted), "Muted." if muted else "Unmuted.")[1])
@@ -120,8 +117,7 @@ def _mute(match, text):
 
 @skills.skill("volume_query",
               r"what(?:'s| is)(?: the)?(?: current)? volume(?: level| set to| at)?"
-              r"|how loud is it|what volume is it(?: at| set to)?",
-              record=False)
+              r"|how loud is it|what volume is it(?: at| set to)?", log=False)
 def _query(match, text):
     def report(speaker):
         level, muted = speaker.volume()

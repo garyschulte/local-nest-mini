@@ -445,8 +445,7 @@ _NAMED = r"(?:(?: and)? (?:call it|called|name it|named|label it|labeled|labelle
 @skills.skill("timer",
               r"(?:set|start|create|make)(?: me)?(?: a| an| the)? timer(?: for| of)? (?P<dur>.+?)" + _NAMED
               + r"|(?:set|start|create|make)(?: me)? (?:a |an )?(?P<dur2>.+?) timer" + _NAMED.replace("name>", "name2>")
-              + r"|timer for (?P<dur3>.+?)" + _NAMED.replace("name>", "name3>"),
-              record=False)
+              + r"|timer for (?P<dur3>.+?)" + _NAMED.replace("name>", "name3>"))
 def _timer_skill(match, text):
     duration = match.group("dur") or match.group("dur2") or match.group("dur3")
     name = match.group("name") or match.group("name2") or match.group("name3") or ""
@@ -458,8 +457,7 @@ def _timer_skill(match, text):
 
 @skills.skill("timer_without_duration",
               r"(?:set|start|create|make)(?: me)?(?: a| an| the)? timer"
-              r"(?: (?:called|named|for) (?P<name>.+))?",
-              record=False)
+              r"(?: (?:called|named|for) (?P<name>.+))?")
 def _ask_duration(match, text):
     problem = _cannot_ring()
     if problem:
@@ -472,8 +470,7 @@ def _ask_duration(match, text):
               r"remind me in (?P<dur2>.+?) (?:to|about|that) (?P<what2>.+)"
               r"|remind me (?:to |about |that )?(?P<what>.+) in (?P<dur>.+)"
               r"|(?:set|create) a reminder (?:for|in) (?P<dur3>.+?) (?:to|for|about) (?P<what3>.+)"
-              r"|(?:set|create) a reminder (?:to|for|about) (?P<what4>.+) in (?P<dur4>.+)",
-              record=False)
+              r"|(?:set|create) a reminder (?:to|for|about) (?P<what4>.+) in (?P<dur4>.+)")
 def _reminder_skill(match, text):
     groups = match.groupdict()
     duration = next(groups[key] for key in ("dur", "dur2", "dur3", "dur4") if groups[key])
@@ -488,8 +485,7 @@ def _reminder_skill(match, text):
               r"(?:stop|silence|dismiss|turn off|shut off)"
               r"(?: the| that| my| this)?(?: (?:timer|alarm|reminder|alert|beeping|noise|it|sound))?"
               r"|(?:turn|shut|switch) (?:it|that|the (?:timer|alarm|reminder)) off"
-              r"|shut up|enough|that's enough",
-              record=False)
+              r"|shut up|enough|that's enough")
 def _stop_skill(match, text):
     if TIMERS.silence() or TIMERS.just_silenced():
         return "Okay."
@@ -511,8 +507,7 @@ def _stop_skill(match, text):
 @skills.skill("timer_cancel",
               r"(?:cancel|delete|remove|clear|stop)(?: all)?(?: of)?(?: my| the)? (?:timers|reminders|alarms)"
               r"|(?:cancel|delete|remove|clear|stop)(?: my| the| that)?(?: (?P<name>.+?))? (?:timer|reminder|alarm|alert)"
-              r"|(?:cancel|delete|remove)(?: my| the)? (?:timer|reminder) (?:for|called|named|to) (?P<name2>.+)",
-              record=False)
+              r"|(?:cancel|delete|remove)(?: my| the)? (?:timer|reminder) (?:for|called|named|to) (?P<name2>.+)")
 def _cancel_skill(match, text):
     spoken = skills.normalize(text)
     name = clean_name(match.group("name") or match.group("name2") or "")
@@ -564,8 +559,7 @@ _LEAD = r"(?:(?:tell me|let me know|do you know|i want to know|i'd like to know)
               r"|what's left on(?: the| my)?(?: (?P<name4>.+?))? (?:timer|reminder)"
               r"|time (?:left|remaining)(?: on(?: the| my)?(?: (?P<name5>.+?))? (?:timer|reminder))?"
               r"|(?:check|status of)(?: on)?(?: the| my)?(?: (?P<name6>.+?))? (?:timer|timers|reminder|reminders)"
-              r")",
-              record=False)
+              r")", log=False)
 def _query_skill(match, text):
     name = next((value for key, value in match.groupdict().items()
                  if key.startswith("name") and value), "")
@@ -579,7 +573,7 @@ def _query_skill(match, text):
     return f"You have {_count(len(parts), 'timer')}. " + _list(parts).capitalize() + "."
 
 
-@skills.skill("timer_duration_answer", r"(?:for )?(?P<dur>.+)", record=False)
+@skills.skill("timer_duration_answer", r"(?:for )?(?P<dur>.+)")
 def _duration_answer(match, text):
     """Answers "For how long?". Declines unless that question is outstanding."""
     seconds = parse_duration(match.group("dur"))

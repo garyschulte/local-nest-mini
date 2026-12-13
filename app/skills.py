@@ -15,8 +15,11 @@ Register from any module:
         return "It is sixteen degrees and cloudy."
 
 The handler returns the words to speak, or None to decline and let the model
-answer after all. Set record=False for commands whose exchange should not
-join the conversation history.
+answer after all. Commands stay out of the model's conversation history (pass
+record=True to add an exchange to it). Instead, each one is kept for a while
+in a separate in-memory command log, which "what were my last commands"
+reads. Pass log=False for questions that do nothing, such as "what time is
+it", so the log holds only what was actually done.
 
 Modules named in SKILL_MODULES (comma separated) are imported at start-up, so
 skills can live outside this package.
@@ -25,15 +28,21 @@ A skill can also speak later, unprompted, with skills.announce(text) — for
 timers and alarms. That goes out over Cast, so it needs PLAYER_ENABLED=1.
 """
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
 import contextvars
 import importlib
 import json
 import os
 import re
+import time
 import unicodedata
 
 _SKILLS = []
+_UNLOGGED = set()  # skill names left out of the command log
+# Recently executed commands, newest last. In memory only: lost on restart.
+COMMAND_LOG_SIZE = int(os.environ.get("COMMAND_LOG_SIZE", "100"))
+COMMAND_LOG_SECONDS = float(os.environ.get("COMMAND_LOG_HOURS", "24")) * 3600
+_COMMANDS = deque(maxlen=max(1, COMMAND_LOG_SIZE))
 _ANNOUNCER = None
 _SPEAKER = contextvars.ContextVar("speaker", default=None)
 _SKILL_TASKS = OrderedDict()  # task ids whose reply came from a skill, newest last
@@ -105,16 +114,37 @@ def normalize(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def register(name, pattern, handler, *, record=True) -> None:
+def register(name, pattern, handler, *, record=False, log=True) -> None:
     """Claim utterances fully matching pattern. Earlier registrations win."""
     _SKILLS.append((name, re.compile(pattern), handler, record))
+    if not log:
+        _UNLOGGED.add(name)
 
 
-def skill(name, pattern, *, record=True):
+def skill(name, pattern, *, record=False, log=True):
     def decorate(handler):
-        register(name, pattern, handler, record=record)
+        register(name, pattern, handler, record=record, log=log)
         return handler
     return decorate
+
+
+def log_command(name, heard, reply, speaker=None, at=None) -> None:
+    _COMMANDS.append({"at": time.time() if at is None else at, "skill": name,
+                      "heard": heard, "reply": reply, "speaker": speaker})
+
+
+def recent_commands(count=None, seconds=None, now=None) -> list:
+    """Logged commands, oldest first: the last `count`, and/or those within
+    `seconds`. Entries older than COMMAND_LOG_HOURS are dropped."""
+    now = time.time() if now is None else now
+    while _COMMANDS and now - _COMMANDS[0]["at"] > COMMAND_LOG_SECONDS:
+        _COMMANDS.popleft()
+    entries = list(_COMMANDS)
+    if seconds is not None:
+        entries = [entry for entry in entries if now - entry["at"] <= seconds]
+    if count is not None:
+        entries = entries[-count:] if count > 0 else []
+    return entries
 
 
 def clear() -> None:
@@ -153,6 +183,8 @@ def _dispatch(text: str):
         if reply is None:
             continue  # The skill declined; let the model answer.
         print(json.dumps({"kind": "skill_handled", "skill": name}), flush=True)
+        if name not in _UNLOGGED:
+            log_command(name, text.strip(), str(reply), current_speaker())
         return name, str(reply), record
     # What the model was asked instead, as the skills saw it: for tuning patterns.
     print(json.dumps({"kind": "skill_none", "text": spoken[:200]}), flush=True)

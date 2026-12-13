@@ -27,6 +27,12 @@ You are a voice assistant named Laylo (pronounced "lejlo"). Respond quickly, bri
 - Carefully consider what the user most likely meant, using the conversation context and plausible spoken wording rather than taking every transcribed word literally.
 - If the intended meaning is clear, respond to it naturally. If materially different interpretations remain plausible, ask a brief clarifying question instead of inventing details.
 
+# Speaker commands
+- Timers, reminders, alarms, volume, and the time and date are handled by the speaker's built-in commands before a question reaches you. You do not see those commands or their results.
+- You cannot set, change, or stop anything yourself. Never claim to have set a timer, changed the volume, or done any other action.
+- For what commands were run, suggest asking "what were my last commands".
+- If asked to do one of those things, say the command wasn't recognised and suggest saying it plainly again, for example "set a timer for ten minutes" or "volume fifty percent".
+
 # Responding
 - Output only ordinary spoken text. Do not use tags in square brackets, Markdown, stage directions, or other formatting.
 - Put the direct answer in a short first sentence. Add more detail only when useful.
@@ -292,7 +298,7 @@ def _say_count(number: int) -> str:
               r"|how many (messages|tokens|exchanges)( are)? (in|do you have in) (the|your|our) "
               r"(context|memory|conversation|history)"
               r"|context (length|size|usage)",
-              record=False)
+              record=False, log=False)
 def _context_skill(match, text):
     size = context_size()
     tokens = size["tokens"]
@@ -324,8 +330,17 @@ def _context_skill(match, text):
               r"|(read|tell|show) (me )?(the|your|our) (summary|memory|notes|context|compacted context)"
               r"|what('s| is) in (the|your|our) (summary|memory|notes|context)"
               r"|what('s| is) (the|your|our) summary",
-              record=False)
+              record=False, log=False)
 def _memory_read_skill(match, text):
+    reply = _remembered()
+    recent = len(skills.recent_commands(seconds=3600))
+    if recent:
+        reply += (f" Separately, you've run {_say_count(recent)} command{'' if recent == 1 else 's'}"
+                  f" in the last hour. Ask what your last commands were to hear them.")
+    return reply
+
+
+def _remembered():
     with _conversation_lock:
         summary = _summary
         exchanges = len(_history) // 2
@@ -343,7 +358,7 @@ def _memory_read_skill(match, text):
 @skills.skill("conversation_summarize",
               r"summari[sz]e (the|our|this|your) (conversation|context|chat|memory|history)( so far)?"
               r"|(give me )?a summary of (the|our|this) (conversation|context|chat)( so far)?",
-              record=False)
+              record=False, log=False)
 def _summarize_skill(match, text):
     """A summary of everything so far, written now. It is not stored: the
     remembered context does not change."""
@@ -532,27 +547,26 @@ def respond(text: str, *, on_sentence=None, check=None, task_id=None, speaker=No
                 if record:
                     _history.extend(({"role": "user", "content": text},
                                      {"role": "assistant", "content": reply}))
-                _save()
                 # Streaming replies are spoken from this callback; without it a
                 # skill's answer would be silent when LLM streaming is on.
                 if on_sentence:
                     on_sentence(reply)
-                return reply
-            user_message = {"role": "user", "content": text}
-            messages = [*_history, user_message]
-            if _summary:
-                messages.insert(0, {"role": "system",
-                                    "content": f"Summary of earlier conversation:\n{_summary}"})
-            if task_id is not None:
-                reply = _request_response(messages, on_sentence=on_sentence, check=check, task_id=task_id)
-            elif on_sentence is None and check is None:
-                reply = _request_response(messages)
             else:
-                reply = _request_response(messages, on_sentence=on_sentence, check=check)
-            if check:
-                check()
-            # Failed/cancelled requests and spoken diagnostics are not chat context.
-            _history.extend((user_message, {"role": "assistant", "content": reply}))
+                user_message = {"role": "user", "content": text}
+                messages = [*_history, user_message]
+                if _summary:
+                    messages.insert(0, {"role": "system",
+                                        "content": f"Summary of earlier conversation:\n{_summary}"})
+                if task_id is not None:
+                    reply = _request_response(messages, on_sentence=on_sentence, check=check, task_id=task_id)
+                elif on_sentence is None and check is None:
+                    reply = _request_response(messages)
+                else:
+                    reply = _request_response(messages, on_sentence=on_sentence, check=check)
+                if check:
+                    check()
+                # Failed/cancelled requests and spoken diagnostics are not chat context.
+                _history.extend((user_message, {"role": "assistant", "content": reply}))
             pending = _plan_trim()
             _save()
         if pending:
