@@ -158,10 +158,16 @@ services:
       ASSISTANT_URL: http://127.0.0.1:8099
       ASSISTANT_ENABLED: "1"
       OUTPUT_MODE: native
-      ALLOW_GOOGLE_UPSTREAM: "0"
+      # Capture needs the Nest's control plane working before it will start a
+      # voice turn. BLOCK_HOSTS and the firmware path rules still apply, so
+      # dl.google.com, ota.googlezip.net, redirector.gvt1.com,
+      # update.googleapis.com and *.zip/.bin/.img/.crx stay blocked.
+      ALLOW_GOOGLE_UPSTREAM: "1"
+      # These pin their certificates and reject the forged chain; they are
+      # tunnelled as raw TCP, never decrypted. The Nest blocks on them.
+      PASSTHROUGH_HOSTS: play.googleapis.com,homeplatformmesh-pa.googleapis.com
       # iptables REDIRECT delivers to the LAN address, so listen beyond loopback.
       PROXY_LISTEN_HOST: 0.0.0.0
-      UPSTREAM_ALLOW: clients3.google.com/cast/orchestration/googleoauthtoken
       OFFLINE_BOOTSTRAP_ENABLED: "0"
     mem_limit: 512m
     depends_on:

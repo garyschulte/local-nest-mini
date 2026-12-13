@@ -129,18 +129,37 @@ besides the audio. `app/native.py` builds each local reply from one real
 captured Google reply, `data/native-template.bin`, replacing only the audio.
 It comes from your own device and account, so it is not in the repo.
 
-Capture mode lets exactly two things reach Google:
+Capture mode sets `ALLOW_GOOGLE_UPSTREAM=1` on the proxy, because the Nest will
+not start a voice turn until its control plane works. A narrower allowlist was
+tried first and failed: the Nest retries `play.googleapis.com` and
+`homeplatformmesh-pa.googleapis.com` indefinitely and never opens the Assistant
+stream. Both pin their certificates and reject the forged chain, so they are
+listed in `PASSTHROUGH_HOSTS` and tunnelled as raw TCP, never decrypted.
 
-- the Assistant stream itself, relayed by `nest-s3-capture` (`app.s3_relay`),
-  which saves Google's reply to `data/streams/<flow>-resp.bin`;
-- the Nest's OAuth token refresh,
-  `clients3.google.com/cast/orchestration/googleoauthtoken`
-  (`UPSTREAM_ALLOW`), because a Nest kept offline has an expired token.
+Still blocked during capture, by `BLOCK_HOSTS` and the firmware path rules in
+`nest_relay.py`: `dl.google.com`, `ota.googlezip.net`, `redirector.gvt1.com`,
+`update.googleapis.com`, any path with `/edgedl/`, `/ota/` or `/service/update2`,
+and anything ending `.zip`, `.bin`, `.img` or `.crx`. Check
+`eureka_info` reports `has_update: false` before starting, and keep the window
+short. The Nest keeps its WAN block throughout; the Jetson makes the Google
+connections on its behalf. During capture the Nest still speaks the local
+answer, because the relay swaps Google's audio for the assistant's.
 
-Everything else, including `play.googleapis.com` and firmware update hosts,
-stays blocked as in offline mode. The Nest keeps its WAN block; the Jetson makes
-the Google connections. During capture the Nest still speaks the local answer:
-the relay swaps Google's audio for the assistant's.
+The Jetson must resolve Google hostnames to real Google addresses, or the relay
+and the tunnels connect back to the Jetson itself. Scope the AdGuard rewrites to
+the Nest as a client and check from the Jetson:
+
+```sh
+dig +short assistant-s3-pa.googleapis.com play.googleapis.com
+```
+
+A Nest with no WAN access also has no clock: it has no battery-backed RTC, and
+it resolves `time.google.com`, which the AdGuard rewrite points at the Jetson.
+Without a local NTP server every TLS handshake fails with
+`certificate_unknown`, because each certificate falls outside its validity
+window. Run chrony on the Jetson with `allow <lan>/24` and `local stratum 10`
+(the second line is required, or chrony will not serve clients until it has
+synced upstream itself).
 
 ```sh
 docker compose -f compose.jetson.yml stop nest-s3 nest-proxy

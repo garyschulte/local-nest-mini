@@ -31,7 +31,11 @@ for path in TTS.glob('*'):
         pass
 ROOTS = ('google.com', 'googleapis.com', 'gstatic.com', 'googleusercontent.com', 'googlezip.net', 'gvt1.com', 'gvt2.com')
 BLOCK_HOSTS = ('dl.google.com', 'ota.googlezip.net', 'redirector.gvt1.com', 'update.googleapis.com')
-PASSTHROUGH_HOSTS = ('play.googleapis.com',)
+# Hosts that pin their certificates and refuse the forged chain. They are
+# tunnelled to Google as raw TCP (never decrypted) when ALLOW_GOOGLE_UPSTREAM=1.
+# The Nest blocks on these before it will start a voice turn.
+PASSTHROUGH_HOSTS = tuple(part.strip().lower() for part in os.environ.get(
+    'PASSTHROUGH_HOSTS', 'play.googleapis.com').split(',') if part.strip())
 ASSISTANT_URL = os.environ.get('ASSISTANT_URL', 'http://127.0.0.1:8099').rstrip('/')
 ASSISTANT_ENABLED = os.environ.get('ASSISTANT_ENABLED', '1').lower() in {'1', 'true', 'yes'}
 ASSISTANT_LANG = os.environ.get('ASSISTANT_LANG', 'auto')

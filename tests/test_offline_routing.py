@@ -143,6 +143,34 @@ class OfflineRoutingTest(unittest.TestCase):
                 with patch.dict(os.environ, {"UPSTREAM_ALLOW": ""}):
                     importlib.reload(nest_relay)
 
+    def test_passthrough_hosts_are_configurable_and_need_upstream(self):
+        hosts = ("play.googleapis.com", "homeplatformmesh-pa.googleapis.com")
+        with patch.object(nest_relay, "PASSTHROUGH_HOSTS", hosts):
+            # Offline mode never tunnels, whatever is listed.
+            for host in hosts:
+                data = self.hello(host)
+                self.assertFalse(data.ignore_connection)
+                self.assertEqual(data.context.server.address, ("blocked.invalid", 443))
+            # With upstream enabled they are tunnelled undecrypted to Google.
+            with patch.object(nest_relay, "ALLOW_GOOGLE_UPSTREAM", True):
+                for host in hosts:
+                    data = self.hello(host)
+                    self.assertTrue(data.ignore_connection)
+                    self.assertEqual(data.context.server.address, (host, 443))
+                # An unlisted host is still intercepted, not tunnelled.
+                data = self.hello("clients3.google.com")
+                self.assertFalse(data.ignore_connection)
+
+    def test_passthrough_host_parsing(self):
+        with patch.dict(os.environ, {"PASSTHROUGH_HOSTS": " Play.googleapis.com , other.example "}):
+            import importlib
+            module = importlib.reload(nest_relay)
+            try:
+                self.assertEqual(module.PASSTHROUGH_HOSTS, ("play.googleapis.com", "other.example"))
+            finally:
+                with patch.dict(os.environ, {"PASSTHROUGH_HOSTS": ""}):
+                    importlib.reload(nest_relay)
+
     def test_reverse_proxy_preserves_original_sni_for_local_routing(self):
         flow = tflow.tflow()
         flow.client_conn.tls = True
