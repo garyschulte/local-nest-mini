@@ -109,6 +109,19 @@ class SkillTests(unittest.TestCase):
         self.assertIn("pasta", reply)
         self.assertIn("stretches", reply)
 
+    def test_many_ways_to_ask_for_the_time_left(self):
+        self.say("set a timer for 30 minutes called test")
+        for phrase in ("tell me how much time is left on the timer",
+                       "can you tell me how much time is left",
+                       "how much longer on the timer", "how long until the timer goes off",
+                       "when will the timer go off", "check the timer",
+                       "let me know how much time is left", "how much time do i have left"):
+            with self.subTest(phrase=phrase):
+                self.assertEqual(self.say(phrase), "Thirty minutes left on test.")
+        for unrelated in ("how long is a marathon", "when will the store be open", "check in on mom"):
+            with self.subTest(unrelated=unrelated):
+                self.assertIsNone(self.say(unrelated))
+
     def test_cancel_by_name_by_duration_and_all(self):
         self.say("set a timer for 30 minutes called stretches")
         self.say("set a timer for 5 minutes called pasta")
@@ -136,6 +149,18 @@ class SkillTests(unittest.TestCase):
                 self.assertEqual(self.say(phrase), "Okay.")
                 self.assertTrue(TASKS.cancelled(task_id))
                 self.store._ringing.clear()
+
+    def test_voice_turns_with_a_wake_word_remnant_still_set_timers(self):
+        self.assertIn("starting now", self.say("hey google set a timer for 1 minute"))
+        self.assertIn("starting now", self.say("google set a timer for 1 minute"))
+
+    def test_streaming_replies_speak_the_skill_answer(self):
+        from app import processor
+        spoken = []
+        with patch.object(processor, "_request_response", side_effect=AssertionError("model called")):
+            reply = processor.respond("set a timer for 1 minute", on_sentence=spoken.append)
+        self.assertEqual(spoken, [reply])
+        self.assertIn("starting now", reply)
 
     def test_refuses_when_cast_is_off(self):
         with patch.object(player, "ENABLED", False):

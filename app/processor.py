@@ -220,6 +220,10 @@ def respond(text: str, *, on_sentence=None, check=None, task_id=None) -> str:
                 if record:
                     _history.extend(({"role": "user", "content": text},
                                      {"role": "assistant", "content": reply}))
+                # Streaming replies are spoken from this callback; without it a
+                # skill's answer would be silent when LLM streaming is on.
+                if on_sentence:
+                    on_sentence(reply)
                 return reply
             user_message = {"role": "user", "content": text}
             messages = [*_history, user_message]

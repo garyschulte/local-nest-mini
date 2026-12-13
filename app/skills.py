@@ -80,7 +80,7 @@ def handle(text: str):
     if not spoken:
         return None
     # Politeness and wake-word remnants should not defeat an exact match.
-    spoken = re.sub(r"^(ok |okay |hey |please |could you |can you |would you )+", "", spoken)
+    spoken = re.sub(r"^(ok |okay |hey |hi |google |please |could you |can you |would you )+", "", spoken)
     spoken = re.sub(r"\s+please$", "", spoken)
     for name, pattern, handler, record in _SKILLS:
         match = pattern.fullmatch(spoken)

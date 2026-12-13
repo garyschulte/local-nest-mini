@@ -4,7 +4,12 @@ import re
 
 from .native import _fields
 
-WAKE = re.compile(r"^\s*(?:(?:hey|ok|okay)\s+google)[\s,.!?:;-]*", re.IGNORECASE)
+# Whisper writes the wake word many ways: "Hey Google", "Hey, Google.",
+# "Okay, Google," and sometimes drops "Hey" ("Google, set a timer"). A bare
+# leading "Google" is only stripped when punctuation follows it, so a question
+# such as "Google stock price" is left alone.
+WAKE = re.compile(r"^\s*(?:(?:hey|hi|ok|okay)[\s,.!?]*google(?:[\s,.!?:;-]+|$)|google[,.!?:;-]+\s*)",
+                  re.IGNORECASE)
 MAX_SEGMENT = 4 * 1024 * 1024
 
 

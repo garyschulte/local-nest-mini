@@ -521,17 +521,28 @@ def _cancel_skill(match, text):
     return f"Okay, I've cancelled {found[0].label()}."
 
 
+_LEAD = r"(?:(?:tell me|let me know|do you know|i want to know|i'd like to know) )?"
+
+
 @skills.skill("timer_query",
-              r"how (?:much time|long)(?: is| do i have| have i got)?(?: (?:left|remaining))?"
+              _LEAD + r"(?:"
+              r"how (?:much time|long|much longer)(?: is| do i have| have i got)?(?: (?:left|remaining|to go))?"
               r"(?: (?:on|in|for)(?: the| my)?(?: (?P<name>.+?))? (?:timer|reminder))?"
+              r"|how (?:long|much time) (?:until|till|before)(?: the| my)?(?: (?P<name2>.+?))?"
+              r" (?:timer|reminder|alarm) (?:goes off|is done|finishes|ends|rings|is up)"
+              r"|when (?:will|does|is)(?: the| my)?(?: (?P<name3>.+?))? (?:timer|reminder|alarm)"
+              r" (?:go off|going off|done|finish|finishing|end|ring|be done|up)"
               r"|(?:what|which) (?:timers|reminders)(?: do i have| are (?:running|set|there|left))?"
               r"|(?:list|show)(?: me)?(?: my| the| all)? (?:timers|reminders)"
               r"|(?:do i have|are there)(?: any)? (?:timers|reminders)(?: running| set)?"
-              r"|what's left on(?: the| my)?(?: (?P<name2>.+?))? (?:timer|reminder)"
-              r"|time left(?: on(?: the| my)?(?: (?P<name3>.+?))? (?:timer|reminder))?",
+              r"|what's left on(?: the| my)?(?: (?P<name4>.+?))? (?:timer|reminder)"
+              r"|time (?:left|remaining)(?: on(?: the| my)?(?: (?P<name5>.+?))? (?:timer|reminder))?"
+              r"|(?:check|status of)(?: on)?(?: the| my)?(?: (?P<name6>.+?))? (?:timer|timers|reminder|reminders)"
+              r")",
               record=False)
 def _query_skill(match, text):
-    name = match.group("name") or match.group("name2") or match.group("name3") or ""
+    name = next((value for key, value in match.groupdict().items()
+                 if key.startswith("name") and value), "")
     timers = TIMERS.find(name) if name else TIMERS.active()
     if not timers:
         return f"There's no timer called {name}." if name else "You don't have any timers."

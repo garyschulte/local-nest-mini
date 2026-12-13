@@ -622,7 +622,7 @@ model understanding them. Cast playback must be set up (see above).
 | "set a 10 minute timer called pasta" / "timer for 90 seconds" | timer, optionally named |
 | "set a timer" | asks "For how long?" and takes the next duration you say |
 | "remind me to take my pills in 20 minutes" / "remind me in an hour to call mom" | reminder |
-| "how much time is left" / "what's left on the pasta timer" / "what timers do I have" | remaining time |
+| "(tell me) how much time is left (on the pasta timer)" / "how much longer" / "how long until the timer goes off" / "when will the timer go off" / "check the timer" / "what timers do I have" | remaining time |
 | "cancel the pasta timer" / "cancel the 10 minute timer" / "cancel all timers" | cancel |
 | "stop" / "silence the alarm" / "stop the timer" / "turn it off" | silence a ringing alarm |
 
