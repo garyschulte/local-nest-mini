@@ -606,10 +606,17 @@ what a timer skill would call when it fires.
 `PLAYER_ENABLED=1` does not change how voice turns are answered while
 `LLM_STREAMING=0`; native replies are unaffected.
 
-One limitation for timers: a skill does not know **which** speaker asked. The
-Assistant connection reaches `nest-s3` through the proxy's raw TCP tunnel, so
-the speaker's address is lost on the way. Announcing on the speaker that set a
-timer needs that identity carried through, which is not done yet.
+#### Which speaker asked
+
+The Assistant connection reaches `nest-s3` through the proxy's raw TCP tunnel,
+so `nest-s3` only ever sees the proxy as its peer. To recover the speaker,
+`nest_relay.py` records, for every tunnel it opens, the local port it used and
+the speaker behind it, in `data/s3-peers/<port>` (removed when the tunnel
+closes, and cleared at proxy start-up because ports get reused). That local
+port is exactly the peer port `nest-s3` sees, so the lookup is exact rather
+than a timing guess. `nest-s3` sends the speaker with each question, and skills
+read it with `skills.current_speaker()`. HTTP requests can pass it as
+`"speaker"`; without it, skills act on the default speaker.
 
 ### Timers and reminders
 
@@ -650,7 +657,7 @@ speaker can hear its wake word.
 | --- | --- | --- |
 | `TIMER_ALARM_SECONDS` | 120 | how long a timer rings |
 | `REMINDER_ALARM_SECONDS` | 30 | how long a reminder rings |
-| `TIMER_SPEAKERS` | `all` | `all` (every `CAST_HOSTS` speaker), `default`, or a comma list |
+| `TIMER_SPEAKERS` | `origin` | `origin` (the speaker that set it; all of them if unknown), `all`, `default`, or a comma list |
 | `TIMER_GRACE_SECONDS` | 300 | after a restart, still ring timers this overdue |
 
 Timers are saved in `data/timers.json`, so recreating the container does not
@@ -661,11 +668,26 @@ curl -s localhost:8099/timers | jq
 curl -s localhost:8099/timers/stop -X POST -d '{}'
 ```
 
-Every speaker rings because the speaker that set a timer is not known — see
-the limitation under Cast above. Two things are untested on real hardware:
+A timer rings on the speaker that set it (see "Which speaker asked" above).
+Timers set over HTTP without a `speaker` ring on every speaker. Two things are untested on real hardware:
 whether the speaker handles "Hey Google, stop" itself for Cast media (if it
 pauses playback locally, the alarm treats a pause as silenced), and how
 reliably the speaker hears a command over its own alarm.
+
+### Volume
+
+| Say | Does |
+| --- | --- |
+| "volume half" / "volume 40 percent" / "set the volume to 4" / "volume max" | set a level |
+| "volume up" / "turn it down" / "a bit louder" / "a lot quieter" | step by 10 percent (20 for "a lot") |
+| "mute" / "unmute" | mute |
+| "what's the volume" / "how loud is it" | report it |
+
+A bare number up to 10 is read on Google's 1–10 scale ("volume 4" is 40
+percent); above 10, or with "percent", it is a percentage. The change goes to
+the speaker that heard you. It is the speaker's own volume over Cast, so its
+spoken replies and alarms follow it. If the speaker cannot be reached you are
+told so, rather than the request falling through to the model.
 
 ### Voice commands (skills)
 

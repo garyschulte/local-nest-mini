@@ -169,6 +169,34 @@ class _Player:
             return {"played": True, "state": state, "url": url}
         raise RuntimeError(f"Cast did not start playback: {state}")
 
+    def _with_cast(self, action):
+        """Run action(cast) on a live connection, reconnecting once if stale."""
+        if not ENABLED:
+            raise RuntimeError("Cast control is disabled; set PLAYER_ENABLED=1")
+        with self._lock:
+            try:
+                return action(self._connect())
+            except Exception:
+                self.close()
+                return action(self._connect())
+
+    def volume(self):
+        """(level 0..1, muted) as the speaker reports it."""
+        return self._with_cast(lambda cast: (cast.status.volume_level, cast.status.volume_muted))
+
+    def set_volume(self, level):
+        """Set the speaker's own volume, which also governs its spoken replies."""
+        level = min(1.0, max(0.0, float(level)))
+        def apply(cast):
+            if cast.status.volume_muted:
+                cast.set_volume_muted(False)
+            cast.set_volume(level)
+            return level
+        return self._with_cast(apply)
+
+    def set_muted(self, muted):
+        return self._with_cast(lambda cast: cast.set_volume_muted(bool(muted)))
+
     def stop(self, url):
         with self._lock:
             if self._cast is not None:

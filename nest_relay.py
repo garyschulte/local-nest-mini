@@ -22,8 +22,15 @@ DATA_DIR = Path(os.environ.get('DATA_DIR', '/data'))
 STREAMS = DATA_DIR / 'streams'
 TTS = Path(os.environ.get('TTS_DIR', str(DATA_DIR / 'tts')))
 LOGS = DATA_DIR / 'logs'
-for directory in (STREAMS, TTS, LOGS):
+# Which speaker owns each tunnel into the local S3 endpoint: file name is the
+# proxy's local port, which is the peer port nest-s3 sees; content is the
+# speaker's address. The raw tunnel would otherwise hide the speaker entirely.
+PEERS = DATA_DIR / 's3-peers'
+for directory in (STREAMS, TTS, LOGS, PEERS):
     directory.mkdir(parents=True, exist_ok=True)
+# Records from a previous run are stale, and the OS reuses port numbers.
+for stale in PEERS.glob('*'):
+    stale.unlink(missing_ok=True)
 for path in TTS.glob('*'):
     try:
         os.chmod(path, 0o644)
@@ -214,6 +221,23 @@ class NestRelay:
         if tunnel:
             data.ignore_connection = True
             log('passthrough', host=host, client=client)
+
+    @staticmethod
+    def _s3_tunnel(server):
+        address = getattr(server, 'address', None)
+        return address is not None and tuple(address) == ('127.0.0.1', S3_SERVER_PORT)
+
+    def server_connected(self, data):
+        if not self._s3_tunnel(data.server) or not data.server.sockname:
+            return
+        port, client = data.server.sockname[1], peer_ip(data.client)
+        if client:
+            (PEERS / str(port)).write_text(client)
+            log('s3_peer', port=port, client=client)
+
+    def server_disconnected(self, data):
+        if self._s3_tunnel(data.server) and data.server.sockname:
+            (PEERS / str(data.server.sockname[1])).unlink(missing_ok=True)
 
     def tls_established_client(self, data: tls.TlsData):
         log('tls_accepted', host=data.context.client.sni or '',

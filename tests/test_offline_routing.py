@@ -245,6 +245,21 @@ class OfflineRoutingTest(unittest.TestCase):
         self.assertTrue(blocked)
         self.assertIn("client", blocked[0].kwargs)
 
+    def test_s3_tunnels_record_which_speaker_owns_them(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(nest_relay, "PEERS", Path(directory)):
+            data = SimpleNamespace(
+                client=SimpleNamespace(peername=("192.0.2.11", 51000)),
+                server=SimpleNamespace(address=("127.0.0.1", 18444), sockname=("127.0.0.1", 49162)))
+            nest_relay.NestRelay().server_connected(data)
+            self.assertEqual((Path(directory) / "49162").read_text(), "192.0.2.11")
+            nest_relay.NestRelay().server_disconnected(data)
+            self.assertFalse((Path(directory) / "49162").exists())
+            # Other upstream connections are not recorded.
+            data.server.address = ("clients3.google.com", 443)
+            nest_relay.NestRelay().server_connected(data)
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
     def test_reverse_proxy_preserves_original_sni_for_local_routing(self):
         flow = tflow.tflow()
         flow.client_conn.tls = True

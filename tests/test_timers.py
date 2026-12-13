@@ -179,6 +179,17 @@ class SkillTests(unittest.TestCase):
         self.clock.now += timers.JUST_SILENCED_SECONDS + 1
         self.assertEqual(self.say("stop the timer"), "Okay, I've cancelled rice.")
 
+    def test_timers_remember_and_ring_the_speaker_that_set_them(self):
+        handled = skills.handle("set a timer for 5 minutes", "192.0.2.11")
+        self.assertIn("starting now", handled[1])
+        (timer,) = self.store.active()
+        self.assertEqual(timer.speaker, "192.0.2.11")
+        with patch.object(timers, "TIMER_SPEAKERS", "origin"), \
+                patch.object(player, "CAST_HOSTS", ["192.0.2.10", "192.0.2.11"]):
+            self.assertEqual(self.store.speakers(timer), ["192.0.2.11"])
+            unknown = timers.Timer("u", "timer", "", 60, 0)
+            self.assertEqual(self.store.speakers(unknown), ["192.0.2.10", "192.0.2.11"])
+
     def test_refuses_when_cast_is_off(self):
         with patch.object(player, "ENABLED", False):
             self.assertIn("Cast playback is turned off", self.say("set a timer for 5 minutes"))

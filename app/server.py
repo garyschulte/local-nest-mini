@@ -24,8 +24,8 @@ from .fast_tts import FastTTS, MODELS as FAST_TTS_MODELS
 from .live_turn import LiveTurns
 from .omnivoice_tts import MODEL as OMNIVOICE_MODEL_NAME
 from .player import PLAYER, player_for
-from .processor import history_state, reset_history, respond, streaming_enabled
-from . import skills, timers
+from .processor import history_state, remember_speaker, reset_history, respond, streaming_enabled
+from . import skills, timers, volume  # noqa: F401  (volume registers skills)
 from .reply_stream import ReplyStreams
 from .omnivoice_stream import NativeStreamError, stream_lines
 from .tasks import TASKS, TaskCancelled
@@ -850,6 +850,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/process":
                 task_id = _ensure_task(task_id, source="http", final_stage="process")
                 text = str(data.get("input", "")).strip()
+                remember_speaker(task_id, str(data.get("speaker") or "").strip() or None)
                 stage = "process"
                 TASKS.start(task_id, stage)
                 response = respond(text, task_id=task_id)
@@ -884,6 +885,7 @@ class Handler(BaseHTTPRequestHandler):
                 task_id = _ensure_task(task_id, source="http")
                 text = str(data.get("text", "")).strip()
                 lang = str(data.get("lang", "auto")).lower()
+                remember_speaker(task_id, str(data.get("speaker") or "").strip() or None)
                 if _streams_native_reply(acknowledged=data.get("native_ack") is True):
                     stage = "process"
                     self._json(200, STREAMS.start(task_id, text, lang))

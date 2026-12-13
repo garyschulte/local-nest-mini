@@ -41,9 +41,10 @@ from .tasks import TASKS, TaskCancelled
 TIMER_ALARM_SECONDS = float(os.environ.get("TIMER_ALARM_SECONDS", "120"))
 REMINDER_ALARM_SECONDS = float(os.environ.get("REMINDER_ALARM_SECONDS", "30"))
 TIMER_GRACE_SECONDS = float(os.environ.get("TIMER_GRACE_SECONDS", "300"))
-# "all" rings every CAST_HOSTS speaker, "default" only the first, or a comma
-# separated list of addresses or Cast names.
-TIMER_SPEAKERS = os.environ.get("TIMER_SPEAKERS", "all").strip()
+# "origin" rings the speaker that set the timer, or every CAST_HOSTS speaker
+# when that is unknown; "all" always rings every one; "default" only the first;
+# or a comma separated list of addresses or Cast names.
+TIMER_SPEAKERS = os.environ.get("TIMER_SPEAKERS", "origin").strip()
 MAX_SECONDS = 24 * 3600
 PENDING_SECONDS = 60  # how long "For how long?" waits for an answer
 # The wake word silences a ringing alarm before the user finishes saying
@@ -154,6 +155,7 @@ class Timer:
     name: str          # spoken label, may be empty for an unnamed timer
     seconds: float     # requested duration
     deadline: float    # wall-clock epoch seconds
+    speaker: str = ""  # address of the speaker that set it, if known
 
     def alert_text(self) -> str:
         if self.kind == "reminder":
@@ -211,9 +213,9 @@ class Timers:
             log("timers_save_failed", error=str(exc))
 
     # Changes
-    def add(self, seconds, name="", kind="timer") -> Timer:
+    def add(self, seconds, name="", kind="timer", speaker="") -> Timer:
         timer = Timer(uuid.uuid4().hex[:8], kind, (name or "").strip(), float(seconds),
-                      self.clock() + float(seconds))
+                      self.clock() + float(seconds), speaker or "")
         with self._cond:
             self._timers.append(timer)
             self._pending = None
@@ -302,10 +304,12 @@ class Timers:
                 self._cond.wait(timeout=max(0.05, min(wait, 30)))
 
     # Ringing
-    def speakers(self) -> list:
+    def speakers(self, timer=None) -> list:
+        if TIMER_SPEAKERS == "origin" and timer is not None and timer.speaker:
+            return [timer.speaker]
         if TIMER_SPEAKERS == "default":
             return [None]
-        if TIMER_SPEAKERS == "all":
+        if TIMER_SPEAKERS in ("all", "origin"):
             return list(player.CAST_HOSTS) or [None]
         return [item.strip() for item in TIMER_SPEAKERS.split(",") if item.strip()] or [None]
 
@@ -325,10 +329,11 @@ class Timers:
             files.append(clip)
             TASKS.finish(task_id, "tts")
             TASKS.check(task_id)
-            TASKS.start(task_id, "output", transport="cast", speakers=len(self.speakers()))
+            targets = self.speakers(timer)
+            TASKS.start(task_id, "output", transport="cast", speakers=len(targets))
             url = self.url_for(clip)
             threads = [threading.Thread(target=self._play_on, args=(speaker, url, task_id, seconds),
-                                        daemon=True) for speaker in self.speakers()]
+                                        daemon=True) for speaker in targets]
             for thread in threads:
                 thread.start()
             for thread in threads:
@@ -424,7 +429,8 @@ def _set(seconds, name, kind="timer"):
     problem = _cannot_ring()
     if problem:
         return problem
-    timer = TIMERS.add(seconds, name if kind == "reminder" else clean_name(name), kind)
+    timer = TIMERS.add(seconds, name if kind == "reminder" else clean_name(name), kind,
+                       skills.current_speaker())
     if kind == "reminder":
         return f"Okay, I'll remind you to {timer.name} in {say_duration(seconds)}."
     if timer.name:
@@ -478,7 +484,7 @@ def _reminder_skill(match, text):
 
 
 @skills.skill("timer_stop",
-              r"(?:stop|silence|dismiss|turn off|shut off|quiet|mute)"
+              r"(?:stop|silence|dismiss|turn off|shut off)"
               r"(?: the| that| my| this)?(?: (?:timer|alarm|reminder|alert|beeping|noise|it|sound))?"
               r"|(?:turn|shut|switch) (?:it|that|the (?:timer|alarm|reminder)) off"
               r"|shut up|enough|that's enough",

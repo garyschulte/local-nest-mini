@@ -1,4 +1,6 @@
 import asyncio
+import json
+from types import SimpleNamespace
 import tempfile
 import threading
 import unittest
@@ -182,6 +184,31 @@ class S3TransportTest(unittest.IsolatedAsyncioTestCase):
             REAL_SILENCE_ALARMS("flow")
         self.assertEqual(call.call_args.args[0], "/timers/stop")
         self.assertEqual(call.call_args.kwargs["timeout"], 2)
+
+    def test_speaker_is_recovered_from_the_proxys_port_record(self):
+        peers = Path(self.temp.name) / "s3-peers"
+        peers.mkdir()
+        (peers / "49162").write_text("192.0.2.11\n")
+        self.assertEqual(s3_server.speaker_for_peer(("127.0.0.1", 49162)), "192.0.2.11")
+        self.assertIsNone(s3_server.speaker_for_peer(("127.0.0.1", 1)))
+        self.assertIsNone(s3_server.speaker_for_peer(None))
+
+    def test_the_speaker_is_sent_with_the_question(self):
+        peers = Path(self.temp.name) / "s3-peers"
+        peers.mkdir()
+        (peers / "40000").write_text("192.0.2.11")
+        writer = SimpleNamespace(get_extra_info=lambda name: ("127.0.0.1", 40000))
+        s3_server.remember_speaker("flow-1", writer)
+        sent = []
+        def assistant(path, body, content_type, task_id=None, timeout=300):
+            sent.append((path, json.loads(body) if body.startswith(b"{") else None))
+            return {"text": "hey google volume half"} if path.startswith("/transcribe") \
+                else {"audio_ogg_path": __file__}
+        with patch.object(s3_server, "_assistant", side_effect=assistant):
+            s3_server._prepare_query(b"audio", "flow-1", 5, [5], 0.0)
+        answer = next(body for path, body in sent if path == "/answer")
+        self.assertEqual(answer["speaker"], "192.0.2.11")
+        self.assertEqual(answer["text"], "volume half")
 
     async def test_model_failure_returns_grpc_error(self):
         request = self.wake + _frame(_field(293101, _field(1, b"fLaC" + bytes(16))))

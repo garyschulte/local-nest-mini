@@ -84,6 +84,18 @@ def _forget() -> int:
     return dropped
 
 
+# Speaker of each in-flight turn, by task id, so skills reached through any
+# path (plain or streaming replies) can act on the speaker that asked.
+_TURN_SPEAKERS = {}
+
+
+def remember_speaker(task_id, speaker) -> None:
+    if task_id and speaker:
+        _TURN_SPEAKERS[task_id] = speaker
+        while len(_TURN_SPEAKERS) > 256:
+            _TURN_SPEAKERS.pop(next(iter(_TURN_SPEAKERS)))
+
+
 def reset_history() -> int:
     """Forget the conversation. Returns how many messages were dropped."""
     with _conversation_lock:
@@ -204,7 +216,7 @@ def _api_style(base_url):
     return style
 
 
-def respond(text: str, *, on_sentence=None, check=None, task_id=None) -> str:
+def respond(text: str, *, on_sentence=None, check=None, task_id=None, speaker=None) -> str:
     text = (text or "").strip()
     if not text:
         raise ValueError("input must not be empty")
@@ -214,7 +226,7 @@ def respond(text: str, *, on_sentence=None, check=None, task_id=None) -> str:
             if check:
                 check()
             _expire_history(time.monotonic())
-            handled = skills.handle(text)
+            handled = skills.handle(text, speaker or _TURN_SPEAKERS.pop(task_id, None))
             if handled is not None:
                 _name, reply, record = handled
                 if record:

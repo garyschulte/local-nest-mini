@@ -167,6 +167,28 @@ def _reply_lang(text):
     return "ru" if _has_cyrillic(text) else "en"
 
 
+# Written by nest_relay: data/s3-peers/<proxy local port> holds the address of
+# the speaker behind that tunnel. Our peer port is that local port.
+_TURN_SPEAKERS = {}
+
+
+def speaker_for_peer(peer):
+    """The speaker behind a proxied connection, or None if it is not recorded."""
+    try:
+        return (DATA_DIR / "s3-peers" / str(int(peer[1]))).read_text().strip() or None
+    except (TypeError, ValueError, IndexError, OSError):
+        return None
+
+
+def remember_speaker(flow_id, writer):
+    speaker = speaker_for_peer(writer.get_extra_info("peername"))
+    if speaker:
+        _TURN_SPEAKERS[flow_id] = speaker
+        while len(_TURN_SPEAKERS) > 256:
+            _TURN_SPEAKERS.pop(next(iter(_TURN_SPEAKERS)))
+    return speaker
+
+
 def _silence_alarms(flow_id):
     """A voice turn has started: stop any ringing timer alarm.
 
@@ -226,6 +248,7 @@ def synthesize_query(audio, task_id, byte_count, segment_sizes, received):
 
 
 def _prepare_query(audio, task_id, byte_count, segment_sizes, received, follow_on=False):
+    speaker = _TURN_SPEAKERS.pop(task_id, None)
     if follow_on:
         log("local_follow_on_disabled", task_id=task_id)
         return None
@@ -250,6 +273,7 @@ def _prepare_query(audio, task_id, byte_count, segment_sizes, received, follow_o
         "play": False,
         "native_ack": True,
         "task_id": task_id,
+        "speaker": speaker,
     }).encode(), "application/json", task_id)
     ogg = Path(result["audio_ogg_path"]).read_bytes()
     return ogg, result
@@ -651,6 +675,7 @@ class Server:
         try:
             async with self.model_lock:
                 state.query_started = True
+                remember_speaker(state.flow_id, writer)
                 result = await asyncio.to_thread(
                     _run_query, audio, state.flow_id, len(body),
                     [len(x) for x in segments], state.started, not has_wake_audio(body),

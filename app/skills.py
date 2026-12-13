@@ -25,6 +25,7 @@ A skill can also speak later, unprompted, with skills.announce(text) — for
 timers and alarms. That goes out over Cast, so it needs PLAYER_ENABLED=1.
 """
 
+import contextvars
 import importlib
 import json
 import os
@@ -33,6 +34,20 @@ import unicodedata
 
 _SKILLS = []
 _ANNOUNCER = None
+_SPEAKER = contextvars.ContextVar("speaker", default=None)
+
+
+def log_failure(name, exc) -> None:
+    print(json.dumps({"kind": "skill_failed", "skill": name, "error": str(exc)[-500:]}), flush=True)
+
+
+def current_speaker():
+    """Address of the speaker the current command came from, if known.
+
+    Known for voice turns (nest-s3 recovers it from the proxy); None for HTTP
+    requests that did not say, in which case act on the default speaker.
+    """
+    return _SPEAKER.get()
 
 
 def set_announcer(function) -> None:
@@ -74,8 +89,16 @@ def names() -> list:
     return [name for name, _pattern, _handler, _record in _SKILLS]
 
 
-def handle(text: str):
+def handle(text: str, speaker=None):
     """Return (name, reply, record) for the first skill that answers."""
+    token = _SPEAKER.set(speaker)
+    try:
+        return _dispatch(text)
+    finally:
+        _SPEAKER.reset(token)
+
+
+def _dispatch(text: str):
     spoken = normalize(text)
     if not spoken:
         return None
@@ -89,8 +112,7 @@ def handle(text: str):
         try:
             reply = handler(match, text)
         except Exception as exc:
-            print(json.dumps({"kind": "skill_failed", "skill": name,
-                              "error": str(exc)[-500:]}), flush=True)
+            log_failure(name, exc)
             continue
         if reply is None:
             continue  # The skill declined; let the model answer.

@@ -23,7 +23,7 @@ from h2.events import (
 from app.native import AUDIO_FIELD, _fields, build_response
 from app.s3_audio import extract_flac_segments, extract_query_audio
 from app.s3_server import (
-    DATA_DIR, MAX_BODY, S3_HOST, S3_PORT, Stream, _finish_output,
+    DATA_DIR, MAX_BODY, S3_HOST, S3_PORT, Stream, _finish_output, remember_speaker,
     log, synthesize_query, tls_context, utterance_complete,
 )
 
@@ -138,6 +138,7 @@ class RelayServer:
                 log("s3_segments", flow=state.flow_id, bytes=len(state.body),
                     count=len(segments), sizes=[len(x) for x in segments])
                 if segments:
+                    remember_speaker(state.flow_id, writer)
                     async def run():
                         try:
                             return await asyncio.to_thread(synthesize_query,
