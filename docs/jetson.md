@@ -327,6 +327,41 @@ If the Nest stalls on a host that is still blocked, the proxy logs
 `upstream_blocked` with the exact host and path. If it fails the handshake for
 a host, add that host to `PASSTHROUGH_HOSTS` and retry.
 
+## Local OAuth token bootstrap
+
+The Nest periodically refreshes a Cast token at
+`clients3.google.com/cast/orchestration/googleoauthtoken`. `app/bootstrap.py`
+answers it locally with an OAuth-shaped protobuf built from your device's own
+linked account IDs, so the request never reaches Google. The wire format is
+documented in `docs/cast-bootstrap.md`; no Google token is reused or fabricated.
+
+It needs `data/offline-account-ids.json`, and **fails closed with HTTP 503 when
+the file is missing** — which is easy to overlook, because nothing else
+complains. The IDs travel in the client context of any captured S3 request, so
+once you have run a voice turn through the proxy they are already in
+`data/streams/`:
+
+```sh
+docker compose -f compose.jetson.yml exec nest-assistant python -m app.capture_account_ids --list
+docker compose -f compose.jetson.yml exec nest-assistant python -m app.capture_account_ids
+docker compose -f compose.jetson.yml up -d --force-recreate nest-proxy
+```
+
+`--list` shows which captures contain IDs without writing anything. The file is
+written mode 0600 and the IDs are masked in the command's output, since they
+identify your Google accounts. Like the template, it is excluded from Git and
+from the image build context.
+
+Confirm it is being used — you want `local_bootstrap`, not `local_bootstrap_error`:
+
+```sh
+docker compose -f compose.jetson.yml logs nest-proxy | grep local_bootstrap
+```
+
+`OFFLINE_BOOTSTRAP_ENABLED=0` disables the local answer entirely, which is what
+the capture and init profiles do so the Nest can refresh against Google during
+those windows.
+
 ## Onboarding an additional speaker
 
 A speaker whose cloud state is stale — one that has been unplugged for a while,
