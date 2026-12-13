@@ -435,7 +435,8 @@ def synthesize(text: str, lang: str = "en", task_id: str | None = None, *, cpu_o
         TASKS.check(task_id)
         if task_id:
             TASKS.start(task_id, "tts", engine=FAST_TTS_MODELS[lang])
-        report = FAST_TTS.synthesize(text, lang, output, check=lambda: TASKS.check(task_id))
+        report = FAST_TTS.synthesize(text, lang, output, check=lambda: TASKS.check(task_id),
+                                     voice=skills.voice_for(task_id) if lang == "en" else None)
         if task_id:
             TASKS.start(task_id, "tts", engine=report["engine"], metrics=report)
     elif TTS_BACKEND != "omnivoice":

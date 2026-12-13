@@ -25,6 +25,8 @@ SILENCE = float(os.environ.get("S3_ENDPOINT_SILENCE", "1.8"))
 NO_SPEECH = float(os.environ.get("S3_NO_SPEECH", "5.0"))
 MAX_UTTERANCE = float(os.environ.get("S3_MAX_UTTERANCE", "12.0"))
 MARGIN_DB = float(os.environ.get("S3_SPEECH_MARGIN_DB", "12.0"))
+# Sound this far below the speaker's loudest is background, not speech; 0 disables.
+BELOW_PEAK_DB = float(os.environ.get("S3_SPEECH_BELOW_PEAK_DB", "18.0"))
 MIN_SPEECH = 0.2
 MIN_AUDIO = 0.5
 
@@ -55,28 +57,58 @@ def frame_levels(pcm: bytes) -> list[float]:
     return levels
 
 
+def _sustained(active, need):
+    """Keep only runs of at least `need` consecutive active frames."""
+    kept = [False] * len(active)
+    start = None
+    for index, value in enumerate([*active, False]):
+        if value and start is None:
+            start = index
+        elif not value and start is not None:
+            if index - start >= need:
+                kept[start:index] = [True] * (index - start)
+            start = None
+    return kept
+
+
+def threshold(levels, margin_db=None, below_peak_db=None):
+    """Level a frame must exceed to count as speech.
+
+    Above the turn's noise floor by margin_db, and within below_peak_db of the
+    loudest sustained (200 ms) sound, so background noise well below the
+    speaker's own voice -- a TV, a fan -- does not keep the turn open.
+    """
+    margin_db = MARGIN_DB if margin_db is None else margin_db
+    below_peak_db = BELOW_PEAK_DB if below_peak_db is None else below_peak_db
+    floor = sorted(levels)[len(levels) // 10]
+    level = floor + margin_db
+    if len(levels) >= 2 and below_peak_db > 0:
+        peak = max(min(a, b) for a, b in zip(levels, levels[1:]))
+        level = max(level, peak - below_peak_db)
+    return level
+
+
+def speech_frames(levels, margin_db=None, below_peak_db=None):
+    """Frames in sustained (MIN_SPEECH) sound above threshold()."""
+    if not levels:
+        return []
+    level = threshold(levels, margin_db, below_peak_db)
+    need = max(1, round(MIN_SPEECH / (FRAME / RATE)))
+    return _sustained([value > level for value in levels], need)
+
+
 def decide(levels: list[float], silence=None, no_speech=None, max_utterance=None,
-           margin_db=None):
+           margin_db=None, below_peak_db=None):
     """Return (decision or None, end time in seconds of audio)."""
     silence = SILENCE if silence is None else silence
     no_speech = NO_SPEECH if no_speech is None else no_speech
     max_utterance = MAX_UTTERANCE if max_utterance is None else max_utterance
-    margin_db = MARGIN_DB if margin_db is None else margin_db
     step = FRAME / RATE
     duration = len(levels) * step
     if duration < MIN_AUDIO:
         return None, duration
-    floor = sorted(levels)[len(levels) // 10]
-    speech = [level > floor + margin_db for level in levels]
-    need = max(1, round(MIN_SPEECH / step))
-    started = None
-    run = 0
-    for index, active in enumerate(speech):
-        run = run + 1 if active else 0
-        if run >= need:
-            started = index
-            break
-    if started is None:
+    speech = speech_frames(levels, margin_db, below_peak_db)
+    if not any(speech):
         if duration >= no_speech:
             return NO_SPEECH_DETECTED, duration
         return None, duration

@@ -73,6 +73,9 @@ class SkillTests(unittest.TestCase):
                 ("set a timer for 10 minutes for my pasta", "pasta", 600),
                 ("can you set a timer for an hour and a half please", "", 5400),
                 ("timer for 90 seconds", "", 90),
+                ("Set a timer for 1.5 hours.", "", 5400),
+                ("Set a timer for ½ hour.", "", 1800),
+                ("Set a timer for 1,000 seconds.", "", 1000),
                 ("start a timer for twenty five minutes named bread", "bread", 1500)):
             with self.subTest(text=text):
                 self.store.cancel(self.store.active())

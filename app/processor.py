@@ -229,6 +229,7 @@ def respond(text: str, *, on_sentence=None, check=None, task_id=None, speaker=No
             handled = skills.handle(text, speaker or _TURN_SPEAKERS.pop(task_id, None))
             if handled is not None:
                 _name, reply, record = handled
+                skills.mark_skill_turn(task_id)
                 if record:
                     _history.extend(({"role": "user", "content": text},
                                      {"role": "assistant", "content": reply}))

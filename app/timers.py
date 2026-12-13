@@ -316,6 +316,7 @@ class Timers:
     def ring(self, timer: Timer):
         seconds = REMINDER_ALARM_SECONDS if timer.kind == "reminder" else TIMER_ALARM_SECONDS
         task_id = TASKS.create(source="alarm", label=timer.label())["id"]
+        skills.mark_skill_turn(task_id)
         TASKS.finish(task_id, "received", source="alarm", label=timer.label())
         with self._cond:
             self._ringing[task_id] = timer

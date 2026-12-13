@@ -74,9 +74,13 @@ def _apply(change):
         return "I couldn't reach the speaker to change its volume."
 
 
+# Anything before "volume" is allowed ("I want the volume at 40 percent"); a
+# level that does not parse declines, so "turn the volume up" falls through.
 @skills.skill("volume_set",
-              r"(?:set |change |put |turn )?(?:the )?volume(?: level)?(?: to| at)? (?P<level>.+)",
+              r"(?:.*? )?(?:the )?volume(?: level)?(?: to| at)? (?P<level>.+)",
               record=False)
+# A bare percentage is a volume command whose start was clipped ("to 65 percent").
+@skills.skill("volume_set_clipped", r"(?:to |at )?(?P<level>\S+(?: \S+)? percent)", record=False)
 def _set(match, text):
     level = parse_level(match.group("level"))
     if level is None:

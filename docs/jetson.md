@@ -197,7 +197,8 @@ mkdir -p data models/stt models/fast-tts proxy-config
 # stock models can loop or repeat words there. Writes models/stt/futo-base.en.bin.
 docker run --rm -v "$PWD:/repo" localhost/local-nest-mini:jetson \
   bash /repo/host/convert-futo-stt.sh base.en
-# TTS models (Silero ru + Pocket en; all five files are required).
+# TTS models (Silero ru + Pocket en; the five base files are required, plus the
+# optional skill voice, see "Which voice is answering").
 docker run --rm -v "$PWD:/repo" localhost/local-nest-mini:jetson \
   fast-tts-python -I /repo/host/download-fast-tts.py
 # mitmproxy state directory (the eMudhra signing chain ships with mitmproxy).
@@ -689,6 +690,33 @@ the speaker that heard you. It is the speaker's own volume over Cast, so its
 spoken replies and alarms follow it. If the speaker cannot be reached you are
 told so, rather than the request falling through to the model.
 
+"65%" is a percentage, as is a bare "65 percent" or "to 65 percent". A clip
+like that usually means the start of the command was lost after the wake word.
+"Volume" may come anywhere in the sentence ("I want the volume at 40 percent").
+
+### Which voice is answering
+
+Skill replies and alarms are spoken in a second Pocket voice, `SKILL_VOICE`
+(default `marius`). The model keeps Alba. So you can tell by ear whether a
+command was understood as a command or went to the model.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `SKILL_VOICE` | `marius` | Pocket voice for skills and alarms; `alba` or empty for one voice throughout |
+
+The voice file is downloaded with the other TTS models; rerun the download to
+fetch it on an existing install. Only missing files are fetched:
+
+```sh
+docker run --rm -v "$PWD:/repo" localhost/local-nest-mini:jetson \
+  fast-tts-python -I /repo/host/download-fast-tts.py
+```
+
+`FAST_TTS_EXTRA_VOICES` (comma list, default `marius`) chooses which extra
+voices it fetches. The other Pocket voices include `javert`, `jean`,
+`fantine`, `cosette`, `eponine` and `azelma`. If the file is missing, skills
+quietly use Alba. The task's `tts` engine in the monitor names the voice used.
+
 ### Voice commands (skills)
 
 `app/skills.py` answers whole utterances locally, before the model is asked.
@@ -698,7 +726,11 @@ over", "clear your memory" — which resets the conversation without a model
 call.
 
 Matching is strict on purpose: the transcript is lowercased, stripped of
-punctuation and leading politeness, then must match a pattern **in full**. So
+punctuation and leading politeness, then must match a pattern **in full**.
+Symbols that carry meaning are kept as words or numbers: `%` becomes "percent",
+`½ ¼ ¾` become "half", "quarter" and "three quarters", decimal points stay
+("1.5 hours"), and thousands separators go ("1,000"). The transcript is only
+ever matched and parsed as text, never passed to a shell. So
 "forget this conversation" is a command and "how do I forget a wifi network"
 is not.
 
@@ -733,10 +765,8 @@ Skills run before the model and cannot see conversation context. For anything
 needing understanding — "what about tomorrow?" — use the model's tool calling
 (`app/web_tools.py`) instead, at the cost of a round trip.
 
-Timers and alarms need something this design does not yet have: a way for the
-speaker to start talking on its own. Voice turns are strictly request/response,
-so a skill can record a timer but nothing can announce it. That needs the Cast
-path (`PLAYER_ENABLED`), which is off in this deployment.
+A skill that needs to speak later, as timers do, uses the Cast path
+(`skills.announce`), because voice turns are strictly request/response.
 
 ### Conversation memory
 
@@ -886,6 +916,34 @@ curl sends `Expect: 100-continue` for bodies over 1 KB and waits one second for
 a reply. The assistant uses Python's HTTP/1.0 server, which never sends one.
 Add `-H 'Expect:'` to upload tests. `nest-s3` uses urllib and is unaffected, so
 this never shows up in real voice turns.
+
+### Every command takes about 12 seconds
+
+The speaker never ends a turn on its own: `nest-s3` tells it to stop recording
+once it has heard `S3_ENDPOINT_SILENCE` (1.8 s) without speech, and gives up at
+`S3_MAX_UTTERANCE` (12 s). `"decision": "max_length"` in the `s3_endpoint` log
+lines means it never heard that silence:
+
+```sh
+docker compose -f compose.jetson.yml logs --since 30m nest-s3 | grep '"s3_endpoint"'
+```
+
+Replay the saved turns to see why (the five newest, or name a flow's file):
+
+```sh
+docker compose -f compose.jetson.yml exec nest-s3 python -m app.endpoint_report
+docker compose -f compose.jetson.yml exec nest-s3 python -m app.endpoint_report \
+  /data/streams/<flow>-req.bin
+```
+
+Each 100 ms is drawn as `#` (speech), `+` (above the threshold, but too short
+to count) or `.` (quiet). A frame is speech when it is `S3_SPEECH_MARGIN_DB`
+(12) above the turn's quietest tenth, and within `S3_SPEECH_BELOW_PEAK_DB` (18)
+of your loudest 200 ms, and it is part of at least 200 ms of such sound.
+Background noise, such as a TV or a fan, should fall below that second
+threshold. If `#` runs on after you stopped talking, the noise is close to
+your voice's level: lower `S3_SPEECH_BELOW_PEAK_DB`, or speak closer to the
+speaker.
 
 ### Transcription is slow
 

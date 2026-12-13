@@ -5,6 +5,7 @@ from contextlib import redirect_stdout
 import json
 import os
 from pathlib import Path
+import re
 import resource
 import sys
 import time
@@ -39,9 +40,19 @@ def main():
             "tts_models", "model")
         russian.to("cpu")
         english = TTSModel.load_model(config=str(assets / "pocket.yaml"))
-        voice = english.get_state_for_audio_prompt(assets / "pocket-alba.safetensors")
+        voices = {"alba": english.get_state_for_audio_prompt(assets / "pocket-alba.safetensors")}
 
-        def generate(text, lang):
+        def english_voice(name):
+            """A Pocket voice by name, loaded once; Alba when it is not installed."""
+            name = (name or "alba").lower()
+            if name not in voices:
+                path = assets / f"pocket-{name}.safetensors"
+                if not re.fullmatch(r"[a-z]+", name) or not path.is_file():
+                    return "alba", voices["alba"]
+                voices[name] = english.get_state_for_audio_prompt(path)
+            return name, voices[name]
+
+        def generate(text, lang, voice):
             if lang == "ru":
                 with torch.inference_mode():
                     yield russian.apply_tts(text=text, speaker="xenia", sample_rate=24000,
@@ -53,8 +64,8 @@ def main():
                 raise ValueError("lang must be en or ru")
 
         # Warm both inference paths before reporting readiness.
-        list(generate("Привет.", "ru"))
-        list(generate("Hello.", "en"))
+        list(generate("Привет.", "ru", None))
+        list(generate("Hello.", "en", voices["alba"]))
     send({"ready": True})
     if args.check:
         return
@@ -72,7 +83,8 @@ def main():
             first = None
             chunks = []
             with redirect_stdout(sys.stderr):
-                for chunk in generate(text, lang):
+                voice_name, voice = english_voice(request.get("voice"))
+                for chunk in generate(text, lang, voice):
                     if first is None:
                         first = time.monotonic() - started
                     chunks.append(chunk.reshape(-1))
@@ -82,7 +94,7 @@ def main():
                 raise RuntimeError("TTS returned empty or invalid audio")
             sf.write(output, audio, 24000, subtype="PCM_16")
             seconds = len(audio) / 24000
-            send({"ok": True, "engine": "Silero v5.6 / Xenia" if lang == "ru" else "Pocket TTS 2M / Alba",
+            send({"ok": True, "engine": "Silero v5.6 / Xenia" if lang == "ru" else f"Pocket TTS 2M / {voice_name.title()}",
                   "language": lang, "threads": args.threads,
                   "generation_seconds": round(generation, 4), "first_chunk_seconds": round(first, 4),
                   "audio_seconds": round(seconds, 4), "rtf": round(generation / seconds, 4),

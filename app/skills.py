@@ -25,6 +25,7 @@ A skill can also speak later, unprompted, with skills.announce(text) — for
 timers and alarms. That goes out over Cast, so it needs PLAYER_ENABLED=1.
 """
 
+from collections import OrderedDict
 import contextvars
 import importlib
 import json
@@ -35,6 +36,28 @@ import unicodedata
 _SKILLS = []
 _ANNOUNCER = None
 _SPEAKER = contextvars.ContextVar("speaker", default=None)
+_SKILL_TASKS = OrderedDict()  # task ids whose reply came from a skill, newest last
+_SKILL_TASKS_KEPT = 256
+
+# Pocket voice for skill replies and alarms, so they sound different from the
+# language model (Alba). Empty or "alba" speaks everything in one voice.
+VOICE = os.environ.get("SKILL_VOICE", "marius").strip().lower()
+
+
+def mark_skill_turn(task_id) -> None:
+    """Remember that this task's reply is a skill's, to be spoken in VOICE."""
+    if task_id:
+        _SKILL_TASKS[task_id] = True
+        _SKILL_TASKS.move_to_end(task_id)
+        while len(_SKILL_TASKS) > _SKILL_TASKS_KEPT:
+            _SKILL_TASKS.popitem(last=False)
+
+
+def voice_for(task_id):
+    """The TTS voice for a task: VOICE for skill replies, else None (the default)."""
+    if VOICE and VOICE != "alba" and task_id and task_id in _SKILL_TASKS:
+        return VOICE
+    return None
 
 
 def log_failure(name, exc) -> None:
@@ -64,8 +87,18 @@ def announce(text, *, speaker=None, lang="en"):
 
 
 def normalize(text: str) -> str:
-    text = unicodedata.normalize("NFKC", (text or "").strip().lower())
-    text = re.sub(r"[^\w\s']", " ", text)
+    """Lowercase words for matching. Symbols that carry meaning become words or
+    stay inside numbers; all other punctuation becomes a space."""
+    text = (text or "").strip().lower()
+    # Before NFKC, which turns "½" into "1⁄2".
+    for symbol, words in (("½", "half"), ("¼", "quarter"), ("¾", "three quarters")):
+        text = re.sub(rf"(\d)\s*{symbol}", rf"\1 and a {words}", text)
+        text = text.replace(symbol, f" {words} ")
+    text = unicodedata.normalize("NFKC", text)
+    text = text.replace("%", " percent ")  # "5%" is not "5" (which would mean 50 on a 1-10 scale)
+    text = re.sub(r"(?<=\d),(?=\d{3}\b)", "", text)  # 1,000
+    # Keep decimal points ("1.5 hours"); drop every other symbol.
+    text = re.sub(r"(?!(?<=\d)\.(?=\d))[^\w\s']", " ", text)
     return re.sub(r"\s+", " ", text).strip()
 
 

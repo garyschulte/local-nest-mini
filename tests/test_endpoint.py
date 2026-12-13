@@ -39,6 +39,37 @@ class EndpointDecisionTest(unittest.TestCase):
 
 
 class TranscriptFilterTest(unittest.TestCase):
+    def test_brief_background_sounds_do_not_hold_the_turn_open(self):
+        # A Nest Audio turn: "set volume to 50 percent", then room noise at
+        # -30..-40 dBFS that used to keep the turn open to the 12 s cap.
+        heard = [float(x) for x in (
+            "-14 -29 -16 -14 -22 -32 -28 -22 -27 -24 -23 -26 -23 -29 -35 -32 -36 -38 -29 -36 "
+            "-39 -37 -42 -42 -42 -44 -44 -45 -44 -45 -47 -51 -52 -50 -38 -45 -40 -35 -32 -30 "
+            "-33 -36 -37 -32 -40 -47 -48 -50 -51 -47 -34 -35 -40 -29 -35 -44 -48 -47 -48 -37 "
+            "-36 -35 -36 -40 -45 -48 -49 -34 -40 -39 -42 -34 -40 -35 -30 -38 -39 -35 -35 -33 "
+            "-38 -37 -37 -39 -38 -42 -41 -37 -35 -34 -31 -38 -37 -40 -39 -42 -36 -37 -38 -37 "
+            "-33 -36 -41 -39 -34 -35 -40 -41 -39 -39 -39 -29 -37 -41 -40 -41 -43 -40 -41 -41").split()]
+        for count in range(2, len(heard) + 1, 2):
+            decision, at = endpoint.decide(heard[:count])
+            if decision:
+                break
+        self.assertEqual(decision, endpoint.SPEECH_END)
+        self.assertLessEqual(count / 10, 3.4)
+
+    def test_steady_noise_well_below_the_voice_is_not_speech(self):
+        # A TV 20 dB under the speaker, but 15 dB over the room's quietest moments.
+        decision, at = endpoint.decide(levels((-60, 0.5), (-20, 1.5), (-40, 1.8)))
+        self.assertEqual(decision, endpoint.SPEECH_END)
+        self.assertAlmostEqual(at, 2.0)
+        # The same noise without a louder voice to compare against still counts.
+        self.assertIsNone(endpoint.decide(levels((-60, 0.5), (-40, 1.5), (-40, 1.8)),
+                                          below_peak_db=0)[0])
+
+    def test_a_single_loud_frame_is_not_speech(self):
+        quiet = levels((FLOOR, 1.5), (SPEECH, 2), (FLOOR, 1.0))
+        decision, _ = endpoint.decide([*quiet, SPEECH, *levels((FLOOR, 0.8))])
+        self.assertEqual(decision, endpoint.SPEECH_END)
+
     def test_noise_transcripts(self):
         for text in ("", "おい", "...", "Thank you.", "you", "Продолжение следует..."):
             self.assertTrue(is_noise_transcript(text), text)

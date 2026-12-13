@@ -14,6 +14,20 @@ class NormalisationTest(unittest.TestCase):
                          "forget this conversation")
         self.assertEqual(skills.normalize("what's the weather?"), "what's the weather")
 
+    def test_symbols_whisper_writes_in_numbers(self):
+        cases = {"Set a timer for 1.5 hours.": "set a timer for 1.5 hours",
+                 "Volume 7.5.": "volume 7.5",
+                 "Set a timer for 1,000 seconds.": "set a timer for 1000 seconds",
+                 "Set a timer for ½ hour.": "set a timer for half hour",
+                 "Set a timer for 1½ hours.": "set a timer for 1 and a half hours",
+                 "Volume ¾": "volume three quarters",
+                 "Set volume to 5%.": "set volume to 5 percent",
+                 "Okay, Google. Stop.": "okay google stop",
+                 "Call it bread #2; and $3 (maybe).": "call it bread 2 and 3 maybe"}
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(skills.normalize(text), expected)
+
 
 class DispatchTest(unittest.TestCase):
     def setUp(self):

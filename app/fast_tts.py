@@ -99,12 +99,15 @@ class FastTTS:
         finally:
             self.lock.release()
 
-    def synthesize(self, text, lang, output, *, check=lambda: None, timeout=120):
+    def synthesize(self, text, lang, output, *, check=lambda: None, timeout=120, voice=None):
         self._acquire(check)
         try:
             check()
             self._start(check)
-            self.proc.stdin.write(json.dumps({"text": text, "lang": lang, "output": str(output)}) + "\n")
+            request = {"text": text, "lang": lang, "output": str(output)}
+            if voice:
+                request["voice"] = voice
+            self.proc.stdin.write(json.dumps(request) + "\n")
             self.proc.stdin.flush()
             result = self._receive(check, timeout)
             check()

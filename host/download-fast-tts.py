@@ -1,5 +1,6 @@
 """Prepare portable local assets; downloads happen only during setup."""
 
+import os
 from pathlib import Path
 import shutil
 from urllib.request import urlretrieve
@@ -28,6 +29,17 @@ for source, filename in (
     destination = assets / filename
     if not destination.is_file():
         shutil.copyfile(download_if_necessary(source), destination)
+
+# Optional extra Pocket voices, e.g. the one skills speak with (SKILL_VOICE).
+for name in os.environ.get("FAST_TTS_EXTRA_VOICES", "marius").split(","):
+    name = name.strip().lower()
+    destination = assets / f"pocket-{name}.safetensors"
+    if not name or name == "alba" or destination.is_file():
+        continue
+    try:
+        shutil.copyfile(download_if_necessary(get_predefined_voice(language, name)), destination)
+    except Exception as exc:  # Optional: the assistant falls back to Alba.
+        print(f"Pocket voice {name!r} not downloaded: {type(exc).__name__}: {exc}")
 
 # Relative paths keep the bundle usable after moving the checkout or in Compose.
 config["weights_path"] = "pocket-model.safetensors"

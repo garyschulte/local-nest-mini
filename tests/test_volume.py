@@ -44,6 +44,22 @@ class VolumeSkillTests(unittest.TestCase):
         self.assertEqual(self.say("set the volume to 4"), "Volume forty percent.")
         self.assertEqual(self.say("volume max"), "Volume one hundred percent.")
 
+    def test_percent_sign_is_a_percentage(self):
+        # Whisper writes "5%"; dropping the sign would read 5 on the 1-10 scale.
+        self.assertEqual(self.say("Set volume to 5%."), "Volume five percent.")
+        self.assertEqual(self.say("Okay Google, set volume to 65%."), "Volume sixty five percent.")
+
+    def test_looser_and_clipped_wordings(self):
+        self.assertEqual(self.say("I want the volume at forty percent"), "Volume forty percent.")
+        self.assertEqual(self.say("Change the volume level to 30 percent."), "Volume thirty percent.")
+        # The start of the command lost between the wake word and the question.
+        self.assertEqual(self.say("to 65 percent"), "Volume sixty five percent.")
+        self.assertEqual(self.say("65%."), "Volume sixty five percent.")
+        self.assertEqual(self.say("Volume 7.5."), "Volume seventy five percent.")
+        self.assertEqual(self.say("Volume ¾"), "Volume seventy five percent.")
+        self.assertIsNone(self.say("why is the volume so loud"))
+        self.assertEqual(self.say("turn the volume up"), "Volume sixty percent.")
+
     def test_acts_on_the_speaker_that_heard_it(self):
         self.say("volume half", speaker="192.0.2.11")
         player.player_for.assert_called_with("192.0.2.11")
@@ -100,6 +116,19 @@ class SpeakerContextTests(unittest.TestCase):
         processor.respond("probe", task_id="task-1")
         processor.respond("probe", task_id="task-2")
         self.assertEqual(seen, ["192.0.2.11", None])
+
+
+    def test_skill_replies_are_marked_for_the_skill_voice(self):
+        skills._SKILLS.insert(0, ("probe_voice", __import__("re").compile("probe"),
+                                  lambda m, t: "ok", False))
+        self.addCleanup(lambda: skills._SKILLS.pop(0))
+        processor.respond("probe", task_id="voice-task")
+        with patch.object(skills, "VOICE", "marius"):
+            self.assertEqual(skills.voice_for("voice-task"), "marius")
+            self.assertIsNone(skills.voice_for("some-llm-task"))
+            self.assertIsNone(skills.voice_for(None))
+        with patch.object(skills, "VOICE", "alba"):
+            self.assertIsNone(skills.voice_for("voice-task"))
 
 
 if __name__ == "__main__":

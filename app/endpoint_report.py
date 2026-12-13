@@ -3,8 +3,9 @@
     python -m app.endpoint_report [data/streams/<flow>-req.bin ...]
 
 With no arguments it reports the newest five saved requests. For each turn it
-prints one character per 100 ms frame ('#' counts as speech, '.' as quiet), the
-noise floor and threshold it used, and when it would have ended the turn.
+prints the noise floor and threshold it used, when it would have ended the
+turn, and one character per 100 ms frame: '#' counts as speech, '+' is above
+the threshold but too brief to count, '.' is quiet.
 """
 
 from __future__ import annotations
@@ -40,19 +41,21 @@ def report(path: Path):
         return
     ordered = sorted(levels)
     floor = ordered[len(levels) // 10]
-    threshold = floor + endpoint.MARGIN_DB
+    threshold = endpoint.threshold(levels)
+    speech = endpoint.speech_frames(levels)
     decision, at, decided = replay(levels)
     print(f"{path.name}: {len(levels) / 10:.1f}s of audio")
     print(f"  levels dBFS: min {ordered[0]:.1f}  p10 {floor:.1f}  median {ordered[len(levels) // 2]:.1f}"
           f"  p90 {ordered[len(levels) * 9 // 10]:.1f}  max {ordered[-1]:.1f}")
-    print(f"  speech threshold {threshold:.1f} (floor + {endpoint.MARGIN_DB:g} dB)")
+    print(f"  speech threshold {threshold:.1f} (floor + {endpoint.MARGIN_DB:g} dB,"
+          f" or {endpoint.BELOW_PEAK_DB:g} dB under the loudest sound)")
     if decision:
         print(f"  decision: {decision} at {decided:.1f}s (speech ended {at:.1f}s)")
     else:
         print("  decision: none (the Nest closed the turn first)")
     for start in range(0, len(levels), 50):
-        row = levels[start:start + 50]
-        marks = "".join("#" if level > threshold else "." for level in row)
+        marks = "".join("#" if speech[index] else "+" if levels[index] > threshold else "."
+                        for index in range(start, min(start + 50, len(levels))))
         print(f"  {start / 10:5.1f}s {marks}")
     print("  per-frame dBFS:", " ".join(f"{level:.0f}" for level in levels))
     print()

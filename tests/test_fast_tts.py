@@ -22,7 +22,7 @@ for line in sys.stdin:
     if job["text"] == "die": sys.exit(3)
     if job["text"] == "wait": time.sleep(30)
     output.write_bytes(b"RIFF" + bytes(64))
-    print(json.dumps({"ok": True, "engine": job["lang"]}), flush=True)
+    print(json.dumps({"ok": True, "engine": job["lang"], "voice": job.get("voice")}), flush=True)
 '''
 
 
@@ -45,6 +45,11 @@ class ResidentTTSTests(unittest.TestCase):
             result = self.client.synthesize("Speech.", lang, self.root / f"{lang}.wav")
             self.assertEqual(result["engine"], lang)
             self.assertEqual(self.client.proc.pid, pid)
+
+    def test_voice_is_sent_only_when_asked_for(self):
+        self.assertIsNone(self.client.synthesize("Speech.", "en", self.root / "a.wav")["voice"])
+        result = self.client.synthesize("Speech.", "en", self.root / "b.wav", voice="marius")
+        self.assertEqual(result["voice"], "marius")
 
     def test_worker_exit_removes_partial_audio_and_next_request_recovers(self):
         output = self.root / "speech.wav"
