@@ -95,10 +95,13 @@ def normalize(text: str) -> str:
         text = re.sub(rf"(\d)\s*{symbol}", rf"\1 and a {words}", text)
         text = text.replace(symbol, f" {words} ")
     text = unicodedata.normalize("NFKC", text)
+    # Whisper often writes typographic apostrophes: "What’s the time?"
+    text = re.sub(r"[\u2018\u2019\u02bc\u00b4`]", "'", text)
     text = text.replace("%", " percent ")  # "5%" is not "5" (which would mean 50 on a 1-10 scale)
     text = re.sub(r"(?<=\d),(?=\d{3}\b)", "", text)  # 1,000
     # Keep decimal points ("1.5 hours"); drop every other symbol.
     text = re.sub(r"(?!(?<=\d)\.(?=\d))[^\w\s']", " ", text)
+    text = re.sub(r"\bwhat ?s\b", "what's", text)  # "Whats the time"
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -151,6 +154,8 @@ def _dispatch(text: str):
             continue  # The skill declined; let the model answer.
         print(json.dumps({"kind": "skill_handled", "skill": name}), flush=True)
         return name, str(reply), record
+    # What the model was asked instead, as the skills saw it: for tuning patterns.
+    print(json.dumps({"kind": "skill_none", "text": spoken[:200]}), flush=True)
     return None
 
 

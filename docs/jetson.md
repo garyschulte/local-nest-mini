@@ -694,6 +694,26 @@ told so, rather than the request falling through to the model.
 like that usually means the start of the command was lost after the wake word.
 "Volume" may come anywhere in the sentence ("I want the volume at 40 percent").
 
+### Time and date
+
+| Say | Answer |
+| --- | --- |
+| "what time is it" / "what's the time" / "do you have the time" / "time" | "It's four oh five in the afternoon." |
+| "what's the date" / "what day is it" / "what's today's date" | "Today is Sunday, December thirteenth." |
+| "what year is it" / "what month is it" | "It's twenty twenty six." / "It's December." |
+
+These are answered from the Jetson's clock (`app/clock.py`), not the model.
+Compose mounts the host's `/etc/localtime`, so the answer is in the Jetson's
+time zone. Check it with `timedatectl` on the host, or set one explicitly in
+`.env`:
+
+```sh
+TZ=America/Los_Angeles
+```
+
+Other time questions, such as "what time is it in Tokyo", still go to the
+model.
+
 ### Which voice is answering
 
 Skill replies and alarms are spoken in a second Pocket voice, `SKILL_VOICE`
@@ -771,14 +791,16 @@ A skill that needs to speak later, as timers do, uses the Cast path
 ### Conversation memory
 
 `app/processor.py` keeps the dialogue so follow-up questions work, which costs
-prefill on every turn. Three settings control it, all usable from `.env`:
+prefill on every turn. These settings control it, all usable from `.env`:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `HISTORY_LIMIT` | 50 | messages (25 exchanges) before trimming |
 | `HISTORY_KEEP` | 8 | messages kept when a trim happens |
-| `HISTORY_IDLE_SECONDS` | 900 | forget the conversation after this much silence; 0 disables |
+| `HISTORY_IDLE_SECONDS` | 900 | silence after which the conversation is put away; 0 disables |
+| `HISTORY_IDLE_ACTION` | `compact` | `compact`: fold the whole conversation into the summary, which carries over; `forget`: delete it and the summary |
 | `HISTORY_SUMMARY` | 1 | summarise what is trimmed instead of discarding it |
+| `HISTORY_FILE` | `/data/conversation.json` | where the conversation is saved after every change, so it survives restarts; `off` keeps it in memory only |
 
 When the limit is reached the oldest messages are **summarised**, not thrown
 away: a background call asks the model to condense them into at most five
@@ -800,18 +822,31 @@ append-only history costs almost nothing per turn. A rolling window changes the
 about 4 s per turn at the Xavier's ~390 tok/s once the window is full.
 Dropping back to `HISTORY_KEEP` pays that cost once every few turns instead.
 
-The idle reset matters just as much for a voice assistant, where questions
-hours apart are not one conversation.
+The idle step matters just as much for a voice assistant, where questions
+hours apart are not one conversation. With the default `compact`, a background
+check (every 30 s) folds an idle conversation into the summary. The next
+question then starts with a short history, so it is fast, but earlier facts
+are still available in the summary. If the model is unreachable then, the
+history is kept and the check retries five minutes later. The summary itself
+is never dropped for idleness; only "forget" (or `HISTORY_IDLE_ACTION=forget`)
+removes it. A summary that keeps growing is rewritten to at most five sentences
+each time, so it stays short.
+
+The conversation and summary are saved to `HISTORY_FILE` (mode 0600, under
+`data/`, which git ignores) and restored at start-up, so recreating
+`nest-assistant` no longer loses them. "Forget" and `/reset` empty the file too.
 
 Inspect or clear it by voice:
 
 | Say | Does |
 | --- | --- |
-| "forget / clear / reset / wipe / compact (this, our, the, your) conversation, chat, memory, context or history", "compact", "start over", "start again", "new conversation" | forgets everything, including the summary |
-| "how big is the context", "what's the context length", "how much context is left", "how many messages are in the context", "context size" | tells you the exchanges held, whether there is a summary, the tokens used, the share of the model's window, and how many exchanges remain before the next compaction |
+| "forget / clear / reset / wipe (this, our, the, your) conversation, chat, memory, context or history", "start over", "start again", "new conversation" | forgets everything, including the summary |
+| "compact", "compact (the) conversation / context / memory / history (now)" | compacts now: folds all but the last four exchanges into the summary, or everything if there are no more than that, and says how many |
+| "how big is the context", "what's the context length", "how much context is left", "how many messages are in the context", "context size" | the size in tokens, what it holds (instructions, summary, exchanges), the share of the model's window, and how many exchanges remain before the next compaction |
+| "what do you remember", "read me the summary", "what's in your memory", "what's your summary" | reads the stored compaction summary word for word, and says how many exchanges came after it |
+| "summarize the conversation / context (so far)", "give me a summary of our conversation" | has the model write a summary of everything now, without storing it; what is remembered does not change |
 
-"Compact" is a synonym for clearing: it wipes the context rather than
-summarising it early.
+"Compact" keeps the gist; "forget" keeps nothing.
 
 Or over HTTP:
 
@@ -828,6 +863,14 @@ says "about" instead of "roughly". The window is the loaded model's
 it: when the history outgrows the window, Ollama silently drops the oldest
 messages. If that happens, lower `HISTORY_LIMIT` or
 raise `OLLAMA_CONTEXT_LENGTH`.
+
+A question that no skill matched logs `skill_none` with the text as the
+skills saw it. If a command you expected to work went to the model instead,
+look there first: the wording may need adding to a pattern.
+
+```sh
+docker compose -f compose.jetson.yml logs --since 30m nest-assistant | grep '"skill_none"'
+```
 
 Each compaction logs `history_compacted` with how many messages were dropped
 and whether a summary was produced; failures log `history_compact_failed`.

@@ -201,7 +201,8 @@ class ProcessorTests(unittest.TestCase):
         processor.respond("Remember this")
         self.assertTrue(processor._history)
         with patch.object(processor, "HISTORY_IDLE_SECONDS", 60), \
-                patch.object(processor.time, "monotonic",
+                patch.object(processor, "HISTORY_IDLE_ACTION", "forget"), \
+                patch.object(processor.time, "time",
                              return_value=processor._history_seen + 61):
             processor.respond("Unrelated question")
         # Only the new exchange survives the idle reset.
@@ -209,6 +210,99 @@ class ProcessorTests(unittest.TestCase):
             {"role": "system", "content": processor.SYSTEM_PROMPT},
             {"role": "user", "content": "Unrelated question"},
         ])
+
+    def test_idle_conversations_are_compacted_before_the_next_question(self):
+        processor.respond("Remember this")
+        later = processor._history_seen + 61
+        with patch.object(processor, "HISTORY_IDLE_SECONDS", 60), \
+                patch.object(processor, "_summarize", return_value="They asked me to remember this.") as write:
+            processor.idle_check(later - 2)  # not idle yet
+            write.assert_not_called()
+            processor.idle_check(later)
+        write.assert_called_once()
+        self.assertEqual(list(processor._history), [])
+        self.assertEqual(processor._summary, "They asked me to remember this.")
+        with patch.object(processor, "HISTORY_IDLE_SECONDS", 60), \
+                patch.object(processor.time, "time", return_value=later + 1):
+            processor.respond("Next question")
+        self.assertEqual(self.api.requests[-1]["body"]["messages"], [
+            {"role": "system", "content": processor.SYSTEM_PROMPT},
+            {"role": "system", "content": "Summary of earlier conversation:\nThey asked me to remember this."},
+            {"role": "user", "content": "Next question"},
+        ])
+
+    def test_idle_compaction_at_the_next_turn_when_the_watcher_did_not_run(self):
+        processor.respond("Remember this")
+        with patch.object(processor, "HISTORY_IDLE_SECONDS", 60), \
+                patch.object(processor, "_summarize", return_value="notes"), \
+                patch.object(processor.time, "time", return_value=processor._history_seen + 61):
+            processor.respond("Next question")
+        self.assertEqual(processor._summary, "notes")
+        self.assertEqual(len(processor._history), 2)  # only the new exchange
+        self.assertEqual(processor._history[0]["content"], "Next question")
+
+    def test_failed_idle_compaction_keeps_the_history(self):
+        processor.respond("Remember this")
+        with patch.object(processor, "HISTORY_IDLE_SECONDS", 60), \
+                patch.object(processor, "_idle_failed_at", 0.0), \
+                patch.object(processor, "_summarize", side_effect=RuntimeError("down")) as write:
+            processor.idle_check(processor._history_seen + 61)
+            processor.idle_check(processor._history_seen + 62)  # waits before retrying
+        self.assertEqual(write.call_count, 1)
+        self.assertEqual(len(processor._history), 2)
+
+    def test_compact_now_keeps_the_newest_messages(self):
+        for turn in range(3):
+            processor.respond(f"question {turn}")
+        with patch.object(processor, "_summarize", return_value="earlier notes") as write:
+            self.assertEqual(processor.compact_now(2), 4)
+        self.assertEqual(write.call_args[0][0][0]["content"], "question 0")
+        self.assertEqual(processor._summary, "earlier notes")
+        self.assertEqual(processor._history[0]["content"], "question 2")
+
+    def test_compact_now_discards_a_background_summary_in_flight(self):
+        captured = []
+        with patch.object(processor, "HISTORY_LIMIT", 4), \
+                patch.object(processor, "HISTORY_KEEP", 2), \
+                patch.object(processor, "_spawn", lambda target, args: captured.append((target, args))):
+            for turn in range(3):
+                processor.respond(f"question {turn}")
+        with patch.object(processor, "_summarize", return_value="now"):
+            processor.compact_now(0)
+        target, args = captured[0]
+        with patch.object(processor, "_summarize", return_value="stale"):
+            target(*args)
+        self.assertEqual(processor._summary, "now")
+        self.assertEqual(list(processor._history), [])
+
+    def test_the_conversation_survives_a_restart(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "conversation.json"
+            with patch.object(processor, "_store_path", None):
+                processor.load_history(path)  # nothing saved yet
+                processor.respond("Remember this")
+                processor._summary = "older notes"
+                processor.respond("And this")
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                saved = json.loads(path.read_text())
+                self.assertEqual(len(saved["history"]), 4)
+                processor._history.clear()
+                processor._summary = ""
+                processor.load_history(path)
+                self.assertEqual([m["content"] for m in processor._history][::2],
+                                 ["Remember this", "And this"])
+                self.assertEqual(processor._summary, "older notes")
+                processor.reset_history()
+                self.assertEqual(json.loads(path.read_text())["history"], [])
+                self.assertEqual(json.loads(path.read_text())["summary"], "")
+
+    def test_a_damaged_save_file_starts_fresh(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "conversation.json"
+            path.write_text("{not json")
+            with patch.object(processor, "_store_path", None):
+                processor.load_history(path)
+            self.assertEqual(list(processor._history), [])
 
     def test_reset_history_clears_the_conversation(self):
         processor.respond("Remember this")

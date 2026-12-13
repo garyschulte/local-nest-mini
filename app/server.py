@@ -24,8 +24,9 @@ from .fast_tts import FastTTS, MODELS as FAST_TTS_MODELS
 from .live_turn import LiveTurns
 from .omnivoice_tts import MODEL as OMNIVOICE_MODEL_NAME
 from .player import PLAYER, player_for
+from . import processor
 from .processor import history_state, remember_speaker, reset_history, respond, streaming_enabled
-from . import skills, timers, volume  # noqa: F401  (volume registers skills)
+from . import clock, skills, timers, volume  # noqa: F401  (clock and volume register skills)
 from .reply_stream import ReplyStreams
 from .omnivoice_stream import NativeStreamError, stream_lines
 from .tasks import TASKS, TaskCancelled
@@ -969,6 +970,11 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     TASKS.enable_history(DATA_DIR / "pipeline-history.sqlite3")
     skills.set_announcer(announce)
+    # The conversation survives restarts unless HISTORY_FILE is "off".
+    history_file = os.environ.get("HISTORY_FILE", str(DATA_DIR / "conversation.json")).strip()
+    if history_file.lower() not in ("", "off", "0", "none"):
+        processor.load_history(history_file)
+    processor.start_idle_watch()
     timers.start(DATA_DIR / "timers.json",
                  synthesize=lambda text, task_id: synthesize(text, "en", task_id),
                  url_for=lambda path: tts_urls(path)["audio_url"])

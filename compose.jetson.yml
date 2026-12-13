@@ -20,6 +20,9 @@ x-runtime: &runtime
   restart: unless-stopped
   env_file: .env
   volumes:
+    # The host's time zone, so "what time is it" and the model see local time.
+    # TZ in .env (e.g. TZ=America/Los_Angeles) overrides it.
+    - /etc/localtime:/etc/localtime:ro
     - ./data:/data
     - ./proxy-config:/app/proxy-config
     - ./models/stt:/app/models/stt:ro
@@ -66,6 +69,7 @@ services:
       HISTORY_KEEP: ${HISTORY_KEEP:-8}
       HISTORY_IDLE_SECONDS: ${HISTORY_IDLE_SECONDS:-900}
       HISTORY_SUMMARY: ${HISTORY_SUMMARY:-1}
+      HISTORY_IDLE_ACTION: ${HISTORY_IDLE_ACTION:-compact}
       MONITOR_ENABLED: "1"
       MONITOR_HOST: 0.0.0.0
       MONITOR_PORT: "53412"

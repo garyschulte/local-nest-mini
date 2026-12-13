@@ -15,6 +15,11 @@ class NormalisationTest(unittest.TestCase):
                          "forget this conversation")
         self.assertEqual(skills.normalize("what's the weather?"), "what's the weather")
 
+    def test_typographic_apostrophes_and_missing_ones(self):
+        self.assertEqual(skills.normalize("What\u2019s the time?"), "what's the time")
+        self.assertEqual(skills.normalize("Whats the time"), "what's the time")
+        self.assertEqual(skills.normalize("whatsoever"), "whatsoever")
+
     def test_symbols_whisper_writes_in_numbers(self):
         cases = {"Set a timer for 1.5 hours.": "set a timer for 1.5 hours",
                  "Volume 7.5.": "volume 7.5",
@@ -94,13 +99,42 @@ class ForgetSkillTest(unittest.TestCase):
         with patch.object(processor, "_request_response",
                           side_effect=AssertionError("model was called")):
             for phrase in ("forget this conversation", "start over",
-                           "clear your memory", "new conversation",
-                           "Compact.", "compact the context", "compact our conversation"):
+                           "clear your memory", "new conversation"):
                 processor._history.append({"role": "user", "content": "x"})
                 reply = processor.respond(phrase)
                 self.assertIn("forgotten", reply.lower())
                 self.assertEqual(list(processor._history), [])
                 self.assertEqual(processor._summary, "")
+
+    def test_compact_summarises_instead_of_forgetting(self):
+        processor._history.extend([{"role": "user", "content": f"q{n}"} if n % 2 == 0
+                                   else {"role": "assistant", "content": f"a{n}"} for n in range(12)])
+        with patch.object(processor, "HISTORY_KEEP", 8), \
+                patch.object(processor, "_summarize", return_value="new notes") as write, \
+                patch.object(processor, "_request_response",
+                             side_effect=AssertionError("model was called")):
+            self.assertEqual(processor.respond("Compact the conversation."),
+                             "Done. I condensed two exchanges into my summary and kept the last four"
+                             " as they were.")
+            write.assert_called_once_with(
+                [{"role": "user", "content": "q0"}, {"role": "assistant", "content": "a1"},
+                 {"role": "user", "content": "q2"}, {"role": "assistant", "content": "a3"}],
+                "old notes")
+            self.assertEqual(processor._summary, "new notes")
+            self.assertEqual(len(processor._history), 8)
+            # With no more than HISTORY_KEEP left, everything is folded in.
+            self.assertEqual(processor.respond("compact"),
+                             "Done. I condensed four exchanges into my summary.")
+            self.assertEqual(list(processor._history), [])
+            self.assertEqual(processor.respond("compact"), "There's nothing to compact yet.")
+
+    def test_a_failed_compaction_loses_nothing(self):
+        processor._history.extend([{"role": "user", "content": "hi"},
+                                   {"role": "assistant", "content": "hello"}])
+        with patch.object(processor, "_summarize", side_effect=RuntimeError("down")):
+            self.assertEqual(processor.respond("compact the context"),
+                             "I couldn't compact the conversation just now. Nothing was lost.")
+        self.assertEqual((len(processor._history), processor._summary), (2, "old notes"))
 
     def test_context_size_is_answered_locally(self):
         processor._history.extend([{"role": "user", "content": "x" * 400},
@@ -110,11 +144,13 @@ class ForgetSkillTest(unittest.TestCase):
                 patch.object(processor, "_context_window", return_value=8192), \
                 patch.object(processor, "_chars_per_token", 4.0):
             for phrase in ("How big is the context?", "What's the context length?",
+                           "What\u2019s the context length?", "What is the context length?",
                            "How much context is left?", "context size",
                            "How many messages are in the context?"):
                 with self.subTest(phrase=phrase):
                     reply = processor.respond(phrase)
-                    self.assertIn("three exchanges, plus a summary of earlier ones", reply)
+                    self.assertIn("tokens: my instructions, a summary of earlier conversation"
+                                  " and three exchanges.", reply)
                     self.assertIn("percent of the eight thousand token window", reply)
                     self.assertIn("compacts after twenty two more exchanges", reply)
             self.assertEqual(len(processor._history), 6)  # asking does not add to it
@@ -122,13 +158,44 @@ class ForgetSkillTest(unittest.TestCase):
     def test_context_size_without_a_known_window(self):
         with patch.object(processor, "_context_window", return_value=None), \
                 patch.object(processor, "_summary", ""):
-            self.assertEqual(processor.respond("how big is the context"),
-                             "The context is empty. We're starting fresh.")
+            empty = processor.respond("how big is the context")
+            self.assertTrue(empty.startswith("The context is empty apart from my instructions, roughly "))
+            self.assertTrue(empty.endswith(" tokens."))
             processor._history.extend([{"role": "user", "content": "hi"},
                                        {"role": "assistant", "content": "hello"}])
             reply = processor.respond("how big is the context")
-        self.assertIn("one exchange,", reply)
+        self.assertIn("tokens: my instructions and one exchange.", reply)
         self.assertNotIn("window", reply)
+
+    def test_reading_the_stored_summary(self):
+        processor._history.extend([{"role": "user", "content": "hi"},
+                                   {"role": "assistant", "content": "hello"}])
+        with patch.object(processor, "_request_response",
+                          side_effect=AssertionError("model was called")):
+            for phrase in ("What do you remember?", "Read me the summary.",
+                           "What\u2019s in your memory?", "Whats your summary"):
+                with self.subTest(phrase=phrase):
+                    self.assertEqual(processor.respond(phrase),
+                                     "Here is my summary of our earlier conversation. old notes "
+                                     "Since then we've had one exchange.")
+            processor._summary = ""
+            self.assertIn("no summary yet", processor.respond("what do you remember"))
+            processor._history.clear()
+            self.assertEqual(processor.respond("what do you remember"),
+                             "I don't remember anything yet. The context is empty.")
+
+    def test_summarize_now_does_not_change_what_is_remembered(self):
+        processor._history.extend([{"role": "user", "content": "hi"},
+                                   {"role": "assistant", "content": "hello"}])
+        with patch.object(processor, "_summarize", return_value="We said hello.") as write, \
+                patch.object(processor, "_request_response",
+                             side_effect=AssertionError("model was called")):
+            self.assertEqual(processor.respond("Summarize our conversation so far."), "We said hello.")
+            write.assert_called_once_with(list(processor._history), "old notes")
+            write.side_effect = RuntimeError("down")
+            self.assertEqual(processor.respond("summarize the context"),
+                             "I couldn't write a summary just now.")
+        self.assertEqual((len(processor._history), processor._summary), (2, "old notes"))
 
     def test_reported_usage_calibrates_the_token_estimate(self):
         with patch.object(processor, "_chars_per_token", None):

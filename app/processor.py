@@ -5,6 +5,7 @@ import os
 import threading
 import time
 from collections import deque
+from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
@@ -45,6 +46,11 @@ HISTORY_LIMIT = int(os.environ.get("HISTORY_LIMIT", "50"))
 HISTORY_KEEP = int(os.environ.get("HISTORY_KEEP", "8"))
 # Questions far apart in time are not one conversation. 0 disables the reset.
 HISTORY_IDLE_SECONDS = float(os.environ.get("HISTORY_IDLE_SECONDS", "900"))
+# What idleness does: "compact" folds the whole conversation into the summary,
+# so it carries over to the next session; "forget" deletes it and the summary.
+HISTORY_IDLE_ACTION = os.environ.get("HISTORY_IDLE_ACTION", "compact").strip().lower()
+IDLE_CHECK_SECONDS = 30
+IDLE_RETRY_SECONDS = 300
 # Summarise what is trimmed instead of discarding it. The summary replaces the
 # dropped messages, so old context survives in a few sentences rather than
 # being lost. 0 falls back to plain truncation.
@@ -76,6 +82,53 @@ _conversation_lock = threading.RLock()
 # usage for; turns a character count into a token estimate for any history.
 _chars_per_token = None
 CHARS_PER_TOKEN_GUESS = 4.0
+# The conversation is saved here after every change, so it survives restarts.
+_store_path = None
+_idle_failed_at = 0.0
+
+
+def _log(kind, **fields) -> None:
+    print(json.dumps({"kind": kind, **fields}), flush=True)
+
+
+def load_history(path) -> None:
+    """Restore the saved conversation and keep saving to path from now on."""
+    global _store_path, _summary, _history_seen
+    path = Path(path)
+    with _conversation_lock:
+        _store_path = path
+        try:
+            data = json.loads(path.read_text())
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as exc:
+            _log("history_load_failed", error=str(exc)[-300:])
+            return
+        messages = [{"role": message["role"], "content": message["content"]}
+                    for message in data.get("history") or []
+                    if isinstance(message, dict) and message.get("role") in ("user", "assistant")
+                    and isinstance(message.get("content"), str)]
+        _history.clear()
+        _history.extend(messages)
+        _summary = data.get("summary") if isinstance(data.get("summary"), str) else ""
+        seen = data.get("seen")
+        _history_seen = float(seen) if isinstance(seen, (int, float)) else time.time()
+        _log("history_loaded", messages=len(_history), summary_chars=len(_summary))
+
+
+def _save() -> None:
+    """Write the conversation to disk. Caller holds the lock."""
+    if _store_path is None:
+        return
+    data = {"version": 1, "seen": _history_seen, "summary": _summary, "history": list(_history)}
+    temporary = _store_path.with_name(_store_path.name + ".tmp")
+    try:
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(descriptor, "w") as handle:
+            json.dump(data, handle, ensure_ascii=False)
+        os.replace(temporary, _store_path)
+    except OSError as exc:
+        _log("history_save_failed", error=str(exc)[-300:])
 
 
 def _forget() -> int:
@@ -85,7 +138,42 @@ def _forget() -> int:
     _history.clear()
     _summary = ""
     _generation += 1
+    _save()
     return dropped
+
+
+def compact_now(keep=0):
+    """Fold all but the newest `keep` messages into the summary, now.
+
+    Returns how many messages were folded in (0 when there was nothing to do),
+    or None when the conversation changed underneath and nothing was applied.
+    Raises if the summary could not be written; then nothing is lost. The model
+    call happens outside the lock unless the caller already holds it.
+    """
+    global _summary, _generation
+    with _conversation_lock:
+        snapshot = list(_history)
+        previous = _summary
+        generation = _generation
+    keep = max(0, keep)
+    count = len(snapshot) - keep if len(snapshot) > keep else len(snapshot)
+    if not count:
+        return 0
+    text = _summarize(snapshot[:count], previous)
+    with _conversation_lock:
+        current = list(_history)
+        if generation != _generation or len(current) < count or any(
+                old is not new for old, new in zip(snapshot[:count], current)):
+            return None
+        for _ in range(count):
+            _history.popleft()
+        if text:
+            _summary = text
+        _generation += 1  # A background summary in flight would now pop the wrong messages.
+        _save()
+    _log("history_compacted", dropped=count, kept=len(current) - count, summarised=bool(text),
+         summary_chars=len(text), reason="now")
+    return count
 
 
 # Speaker of each in-flight turn, by task id, so skills reached through any
@@ -107,13 +195,40 @@ def reset_history() -> int:
 
 
 @skills.skill("forget",
-              r"(forget|clear|reset|wipe|compact)( this| our| the| your)?"
+              r"(forget|clear|reset|wipe)( this| our| the| your)?"
               r"( conversation| chat| memory| context| history)"
-              r"|compact( it)?|start (over|again)|new conversation",
+              r"|start (over|again)|new conversation",
               record=False)
 def _forget_skill(match, text):
     _forget()
     return "Okay, I have forgotten our conversation."
+
+
+@skills.skill("compact",
+              r"compact( it)?( now)?"
+              r"|compact( this| our| the| your)?( conversation| chat| memory| context| history)( now)?",
+              record=False)
+def _compact_skill(match, text):
+    """Summarise now, keeping the newest HISTORY_KEEP messages as they are; with
+    no more than that, fold everything in."""
+    with _conversation_lock:
+        held = len(_history)
+    if not held:
+        return "There's nothing to compact yet."
+    keep = HISTORY_KEEP if held > HISTORY_KEEP else 0
+    try:
+        count = compact_now(keep)
+    except Exception as exc:
+        skills.log_failure("compact", exc)
+        return "I couldn't compact the conversation just now. Nothing was lost."
+    if not count:
+        return "I couldn't compact the conversation just now. Nothing was lost."
+    folded = count // 2
+    reply = f"Done. I condensed {_say_count(folded)} exchange{'' if folded == 1 else 's'} into my summary"
+    if keep:
+        kept = keep // 2
+        reply += f" and kept the last {_say_count(kept)} as they were"
+    return reply + "."
 
 
 def _prompt_chars(messages) -> int:
@@ -147,10 +262,11 @@ def context_size() -> dict:
     with _conversation_lock:
         messages = list(_history)
         summary = _summary
-    chars = len(SYSTEM_PROMPT) + len(summary) + _prompt_chars(messages)
+    instructions = SYSTEM_PROMPT + (TOOL_INSTRUCTIONS if web_tools.available() else "")
+    chars = len(instructions) + len(summary) + _prompt_chars(messages)
     tokens = round(chars / (_chars_per_token or CHARS_PER_TOKEN_GUESS))
     return {"messages": len(messages), "exchanges": len(messages) // 2,
-            "summary": bool(summary), "tokens": tokens,
+            "summary": bool(summary), "tokens": tokens, "chars": chars,
             "tokens_measured": _chars_per_token is not None,
             "window": _context_window(), "limit": HISTORY_LIMIT}
 
@@ -179,22 +295,70 @@ def _say_count(number: int) -> str:
               record=False)
 def _context_skill(match, text):
     size = context_size()
+    tokens = size["tokens"]
+    rounded = round(tokens, -1) if tokens < 1000 else round(tokens, -2)
+    amount = f"{'about' if size['tokens_measured'] else 'roughly'} {_say_count(max(10, rounded))} tokens"
     if not size["messages"] and not size["summary"]:
-        return "The context is empty. We're starting fresh."
-    exchanges = size["exchanges"]
-    parts = [f"{_say_count(exchanges)} exchange{'' if exchanges == 1 else 's'}" if exchanges
-             else "no exchanges since the last summary"]
-    if size["summary"]:
-        parts.append("plus a summary of earlier ones")
-    tokens = max(100, round(size["tokens"], -2))
-    amount = f"{'about' if size['tokens_measured'] else 'roughly'} {_say_count(tokens)} tokens"
+        reply = f"The context is empty apart from my instructions, {amount}."
+    else:
+        exchanges = size["exchanges"]
+        parts = ["my instructions"]
+        if size["summary"]:
+            parts.append("a summary of earlier conversation")
+        if exchanges:
+            parts.append(f"{_say_count(exchanges)} exchange{'' if exchanges == 1 else 's'}")
+        listed = parts[0] if len(parts) == 1 else f"{', '.join(parts[:-1])} and {parts[-1]}"
+        reply = f"The context is {amount}: {listed}."
     if size["window"]:
-        percent = max(1, round(100 * size["tokens"] / size["window"]))
+        percent = max(1, round(100 * tokens / size["window"]))
         window = round(size["window"], -3) if size["window"] >= 1000 else size["window"]
-        amount += f", {_words(min(percent, 100))} percent of the {_say_count(window)} token window"
+        reply += f" That's {_words(min(percent, 100))} percent of the {_say_count(window)} token window."
     left = max(0, (size["limit"] - size["messages"]) // 2)
-    return (f"The context holds {', '.join(parts)}, {amount}. "
-            f"It compacts after {_words(left)} more exchange{'' if left == 1 else 's'}.")
+    if size["messages"]:
+        reply += f" It compacts after {_words(left)} more exchange{'' if left == 1 else 's'}."
+    return reply
+
+
+@skills.skill("memory_read",
+              r"what do you remember( about (me|us|our conversation|this conversation))?"
+              r"|(read|tell|show) (me )?(the|your|our) (summary|memory|notes|context|compacted context)"
+              r"|what('s| is) in (the|your|our) (summary|memory|notes|context)"
+              r"|what('s| is) (the|your|our) summary",
+              record=False)
+def _memory_read_skill(match, text):
+    with _conversation_lock:
+        summary = _summary
+        exchanges = len(_history) // 2
+    since = (f" Since then we've had {_say_count(exchanges)} exchange{'' if exchanges == 1 else 's'}."
+             if exchanges else "")
+    if summary:
+        return f"Here is my summary of our earlier conversation. {summary}{since}"
+    if exchanges:
+        return (f"There's no summary yet; one is written after {_words(HISTORY_LIMIT // 2)} exchanges, "
+                f"and we've had {_say_count(exchanges)}. Ask me to summarize the conversation "
+                f"for one now.")
+    return "I don't remember anything yet. The context is empty."
+
+
+@skills.skill("conversation_summarize",
+              r"summari[sz]e (the|our|this|your) (conversation|context|chat|memory|history)( so far)?"
+              r"|(give me )?a summary of (the|our|this) (conversation|context|chat)( so far)?",
+              record=False)
+def _summarize_skill(match, text):
+    """A summary of everything so far, written now. It is not stored: the
+    remembered context does not change."""
+    with _conversation_lock:
+        messages = list(_history)
+        summary = _summary
+    if not messages:
+        if summary:
+            return f"Here is my summary of our earlier conversation. {summary}"
+        return "There's nothing to summarize yet. The context is empty."
+    try:
+        return _summarize(messages, summary)
+    except Exception as exc:
+        skills.log_failure("conversation_summarize", exc)
+        return "I couldn't write a summary just now."
 
 
 def history_state() -> dict:
@@ -203,19 +367,64 @@ def history_state() -> dict:
         state = {"messages": len(_history), "summary": _summary,
                  "summarising": _compacting, "limit": HISTORY_LIMIT,
                  "keep": HISTORY_KEEP, "summary_enabled": HISTORY_SUMMARY,
-                 "idle_seconds": HISTORY_IDLE_SECONDS}
+                 "idle_seconds": HISTORY_IDLE_SECONDS, "idle_action": HISTORY_IDLE_ACTION,
+                 "saved_to": str(_store_path) if _store_path else None}
     size = context_size()
     state.update(tokens=size["tokens"], tokens_measured=size["tokens_measured"],
-                 context_window=size["window"])
+                 chars=size["chars"], context_window=size["window"])
     return state
 
 
+def _idle(now: float) -> bool:
+    return HISTORY_IDLE_SECONDS > 0 and now - _history_seen > HISTORY_IDLE_SECONDS
+
+
 def _expire_history(now: float) -> None:
+    """At the start of a turn. The idle watcher normally got here first; this
+    covers a conversation restored from disk before it ran. Caller holds the lock."""
     global _history_seen
-    if (_history or _summary) and HISTORY_IDLE_SECONDS > 0 \
-            and now - _history_seen > HISTORY_IDLE_SECONDS:
-        _forget()
+    if _idle(now):
+        if HISTORY_IDLE_ACTION == "forget":
+            if _history or _summary:
+                _forget()
+        elif _history:
+            try:
+                compact_now(0)
+            except Exception as exc:  # Keep the history rather than lose it.
+                _log("history_compact_failed", error=str(exc)[-500:], reason="idle")
     _history_seen = now
+
+
+def idle_check(now=None) -> None:
+    """Act on an idle conversation in the background, before the next question."""
+    global _idle_failed_at
+    now = time.time() if now is None else now
+    with _conversation_lock:
+        if not _idle(now) or not (_history or _summary):
+            return
+        if HISTORY_IDLE_ACTION == "forget":
+            _forget()
+            _log("history_idle", action="forget")
+            return
+        if not _history or now - _idle_failed_at < IDLE_RETRY_SECONDS:
+            return
+    try:
+        if compact_now(0):
+            _log("history_idle", action="compact")
+    except Exception as exc:
+        _idle_failed_at = now
+        _log("history_compact_failed", error=str(exc)[-500:], reason="idle")
+
+
+def start_idle_watch() -> None:
+    def watch():
+        while True:
+            time.sleep(IDLE_CHECK_SECONDS)
+            try:
+                idle_check()
+            except Exception as exc:
+                _log("history_idle_failed", error=str(exc)[-500:])
+    threading.Thread(target=watch, name="history-idle", daemon=True).start()
 
 
 def _plan_trim():
@@ -254,6 +463,7 @@ def _compact(dropped, previous, count, generation) -> None:
                 _history.popleft()
             if text:
                 _summary = text
+            _save()
             print(json.dumps({"kind": "history_compacted", "dropped": count,
                               "kept": len(_history), "summarised": bool(text),
                               "summary_chars": len(text)}), flush=True)
@@ -314,7 +524,7 @@ def respond(text: str, *, on_sentence=None, check=None, task_id=None, speaker=No
         with _conversation_lock:
             if check:
                 check()
-            _expire_history(time.monotonic())
+            _expire_history(time.time())
             handled = skills.handle(text, speaker or _TURN_SPEAKERS.pop(task_id, None))
             if handled is not None:
                 _name, reply, record = handled
@@ -322,6 +532,7 @@ def respond(text: str, *, on_sentence=None, check=None, task_id=None, speaker=No
                 if record:
                     _history.extend(({"role": "user", "content": text},
                                      {"role": "assistant", "content": reply}))
+                _save()
                 # Streaming replies are spoken from this callback; without it a
                 # skill's answer would be silent when LLM streaming is on.
                 if on_sentence:
@@ -343,6 +554,7 @@ def respond(text: str, *, on_sentence=None, check=None, task_id=None, speaker=No
             # Failed/cancelled requests and spoken diagnostics are not chat context.
             _history.extend((user_message, {"role": "assistant", "content": reply}))
             pending = _plan_trim()
+            _save()
         if pending:
             _spawn(_compact, pending)
         return reply
