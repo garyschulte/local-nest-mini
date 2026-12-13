@@ -16,7 +16,9 @@ A Nest Mini answered by this PC instead of Google. Nothing is forwarded to Googl
 > via a resident whisper-server, and a template-capture profile. It replaces the
 > ARP/NDP helper with router-side DNS plus host `iptables` rules. See
 > **[docs/jetson.md](docs/jetson.md)** for setup, the host prerequisites that
-> live outside this repo, and troubleshooting. The sections below describe the
+> live outside this repo, and troubleshooting, and
+> **[docs/nest-audio-offline.md](docs/nest-audio-offline.md)** for what a Nest
+> Audio needs in order to boot with nothing forwarded to Google. The sections below describe the
 > original local-infra/Podman deployment.
 
 ```

@@ -457,24 +457,24 @@ router's WAN reject rule, or none of the above applies to it.
 `PROXY_HTTPS_PORT`, `PROXY_HTTP_PORT` and `PROXY_FLOW_FILE` are what make a
 second proxy possible; each instance needs its own flow file.
 
-## Pinned control-plane hosts and reboots
+## Control-plane hosts and reboots
 
-A speaker that is already running tolerates its control-plane hosts failing. A
-speaker that has just booted does not: it will not accept a voice turn until
-they succeed, and the initialised state does **not** survive a power cycle.
-Observed on a Nest Audio — working offline, rebooted, then stuck on
-`homeplatformmesh-pa.googleapis.com` with "Sorry, something is not right".
+**Nothing needs to reach Google.** A Nest Audio boots and answers entirely
+locally once `data/cast-baseconfig.bin` exists. Reaching that took a long
+investigation, written up in [nest-audio-offline.md](nest-audio-offline.md).
 
-The hosts involved so far:
+A running speaker tolerates its control-plane hosts failing; one that has just
+booted does not, and the state it builds does **not** survive a power cycle.
+Only one of those hosts turned out to be load-bearing.
 
-| Host | Decryptable | Notes |
+| Host | Decryptable | Verdict |
 | --- | --- | --- |
-| `clients3.google.com/cast/chromecast/device/baseconfig` | yes | **required at boot**; serve locally, see above |
-| `play.googleapis.com` | no, pins | rejects the forged chain; needs passthrough |
-| `homeplatformmesh-pa.googleapis.com` | no, pins | disconnects mid-handshake; needs passthrough |
-| `lycraservice-pa.googleapis.com` | yes | Nest cloud platform `.../LycraService/Update` |
-| `www.googleapis.com` | no, pins | not yet needed by either speaker |
-| `mtalk.google.com` | n/a | push channel, not HTTP; would need passthrough |
+| `clients3.google.com/cast/chromecast/device/baseconfig` | yes | **required at boot** — served locally, see above |
+| `play.googleapis.com` | no, pins | retries loudly; tolerated, leave refused |
+| `homeplatformmesh-pa.googleapis.com` | no, pins | retries; tolerated, leave refused |
+| `lycraservice-pa.googleapis.com` | yes | tolerated, leave refused |
+| `www.googleapis.com` | no, pins | tolerated, leave refused |
+| `mtalk.google.com` | n/a | push channel, not HTTP; tolerated |
 
 Correctly refused and safe to leave refused, despite noisy retries:
 
@@ -489,34 +489,27 @@ Note that `tools.google.com` cannot be opened with `UPSTREAM_ALLOW` even by
 mistake: `/service/update2` is in the firmware blocklist, which is applied to
 allowlisted hosts too.
 
-The pinned ones cannot be spoofed. We cannot decrypt them, so we cannot learn
-their protocol, so the `app/bootstrap.py` approach used for `googleoauthtoken`
-is not available. Two knobs exist instead, both set in `.env` and applied to
-`nest-proxy`:
+The pinned hosts cannot be spoofed: we cannot decrypt them, so we cannot learn
+their protocol, and the `app/bootstrap.py` approach used for `googleoauthtoken`
+is unavailable. Fortunately none of them are required — on this device they
+retry, fail and are ignored.
+
+Two escape hatches remain for a device that does need them, both set in `.env`.
+Neither is needed on a Nest Audio at firmware 3.78.540761:
 
 ```sh
-# Refuse at the TCP layer instead of offering a certificate the device rejects.
-BLACKHOLE_HOSTS=homeplatformmesh-pa.googleapis.com,play.googleapis.com
-
-# Or: tunnel them to real Google undecrypted, even with upstream otherwise off.
+# Tunnel listed hosts to Google as raw TCP, undecrypted, with upstream off.
 PASSTHROUGH_ALWAYS=1
 PASSTHROUGH_HOSTS=play.googleapis.com,homeplatformmesh-pa.googleapis.com
+
+# Or refuse at the TCP layer instead of offering a certificate it rejects.
+BLACKHOLE_HOSTS=homeplatformmesh-pa.googleapis.com,play.googleapis.com
 ```
 
-`BLACKHOLE_HOSTS` **was tried and did not help.** The theory was that a client
-treats a certificate error as a fault worth retrying forever but a dead
-connection as "offline, carry on degraded". The Nest Audio treats both the
-same: blackholed hosts were refused cleanly and it still would not start. The
-option remains for experimenting with other devices. Blackholed hosts are
-routed to `127.0.0.1:1`, which never listens, so the connection is dropped
-before any certificate is sent. It is checked **before** `PASSTHROUGH_HOSTS`,
-so a host in both lists is refused — which silently defeats a passthrough test
-if an old `BLACKHOLE_HOSTS` line is still in `.env`.
-
-`PASSTHROUGH_ALWAYS=1` is the working configuration, at the cost of two
-permanently open encrypted tunnels to Google whose contents are not visible.
-Voice stays entirely local, every decryptable host is answered locally or
-blocked, and the firmware hosts remain unreachable.
+`BLACKHOLE_HOSTS` was tried and made no difference: this device treats a dead
+connection exactly like a certificate error. It is checked **before**
+`PASSTHROUGH_HOSTS`, so a host in both is refused — which silently defeats a
+passthrough test if a stale `BLACKHOLE_HOSTS` line is left in `.env`.
 
 Restart the proxy after changing either:
 
