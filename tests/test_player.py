@@ -48,5 +48,43 @@ class PlayerTests(unittest.TestCase):
         self.media.play_media.assert_called_once()
 
 
+
+class SpeakerSelectionTests(unittest.TestCase):
+    def setUp(self):
+        saved = dict(player._PLAYERS)
+        self.addCleanup(lambda: (player._PLAYERS.clear(), player._PLAYERS.update(saved)))
+
+    def test_default_speaker_is_the_module_player(self):
+        self.assertIs(player.player_for(None), player.PLAYER)
+        self.assertIs(player.player_for("  "), player.PLAYER)
+
+    def test_addresses_connect_directly_and_names_use_discovery(self):
+        by_address = player.player_for("192.0.2.11")
+        self.assertEqual((by_address.host, by_address.name), ("192.0.2.11", None))
+        by_name = player.player_for("Room speaker")
+        self.assertEqual((by_name.host, by_name.name), (None, "Room speaker"))
+        # One connection per speaker, reused.
+        self.assertIs(player.player_for("192.0.2.11"), by_address)
+
+    def test_direct_connection_uses_the_speakers_own_identity(self):
+        cast = Mock()
+        speaker = player._Player(host="192.0.2.11")
+        identity = (player.uuid.UUID("fb42f337-8f67-843d-bfac-4a8b0ca8bc5d"), None, "Room speaker")
+        with patch.object(player, "_describe", return_value=identity), \
+                patch("pychromecast.get_chromecast_from_host", return_value=cast) as connect, \
+                patch("pychromecast.get_chromecasts") as discover:
+            self.assertIs(speaker._connect(), cast)
+        connect.assert_called_once()
+        self.assertEqual(connect.call_args.args[0], ("192.0.2.11", 8009, *identity))
+        discover.assert_not_called()
+        cast.wait.assert_called_once()
+
+    def test_describe_falls_back_when_the_speaker_cannot_be_asked(self):
+        with patch.object(player.urllib.request, "urlopen", side_effect=OSError("down")):
+            identity, model, name = player._describe("192.0.2.11")
+        self.assertEqual(identity, player.uuid.uuid5(player.uuid.NAMESPACE_DNS, "192.0.2.11"))
+        self.assertEqual((model, name), (None, "192.0.2.11"))
+
+
 if __name__ == '__main__':
     unittest.main()

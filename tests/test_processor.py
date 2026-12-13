@@ -49,9 +49,18 @@ class ProcessorTests(unittest.TestCase):
         cls.thread.join()
 
     def setUp(self):
-        history = patch.object(processor, "_history", processor.deque(maxlen=50))
+        history = patch.object(processor, "_history", processor.deque())
         history.start()
         self.addCleanup(history.stop)
+        for name, value in (("_history_seen", 0.0), ("_summary", ""),
+                            ("_compacting", False), ("_generation", 0)):
+            reset = patch.object(processor, name, value)
+            reset.start()
+            self.addCleanup(reset.stop)
+        # Run the background compaction inline; the lock is released by then.
+        inline = patch.object(processor, "_spawn", lambda target, args: target(*args))
+        inline.start()
+        self.addCleanup(inline.stop)
         self.api.requests = []
         self.api.bodies = []
         self.api.content_type = "application/json"
@@ -97,19 +106,122 @@ class ProcessorTests(unittest.TestCase):
             {"role": "user", "content": "What is my name?"},
         ])
 
-    def test_history_drops_oldest_messages_at_fifty(self):
-        conversation = []
-        for turn in range(30):
-            text, reply = f"question {turn}", f"answer {turn}"
-            self.api.body = json.dumps({"choices": [{"message": {"content": reply}}]}).encode()
-            processor.respond(text)
-            conversation.append({"role": "user", "content": text})
-            self.assertEqual(self.api.requests[-1]["body"]["messages"], [
-                {"role": "system", "content": processor.SYSTEM_PROMPT},
-                *conversation[-50:],
+    def test_history_trims_in_chunks_to_keep_the_prompt_prefix_stable(self):
+        # A rolling window would change the first message every turn and void
+        # the model's prompt cache; trimming in chunks keeps it stable.
+        with patch.object(processor, "HISTORY_LIMIT", 6), \
+                patch.object(processor, "HISTORY_KEEP", 2), \
+                patch.object(processor, "HISTORY_SUMMARY", False):
+            starts = []
+            for turn in range(8):
+                self.api.body = json.dumps(
+                    {"choices": [{"message": {"content": f"answer {turn}"}}]}).encode()
+                processor.respond(f"question {turn}")
+                starts.append(self.api.requests[-1]["body"]["messages"][1:2])
+                self.assertLessEqual(len(processor._history), 6)
+            # Eight turns, but the prefix moved only when a trim happened.
+            changes = sum(1 for a, b in zip(starts, starts[1:]) if a != b)
+            self.assertLessEqual(changes, 3)
+            self.assertEqual(list(processor._history)[-2:], [
+                {"role": "user", "content": "question 7"},
+                {"role": "assistant", "content": "answer 7"},
             ])
-            conversation.append({"role": "assistant", "content": reply})
-            self.assertEqual(list(processor._history), conversation[-50:])
+
+    def test_trimming_summarises_instead_of_discarding(self):
+        with patch.object(processor, "HISTORY_LIMIT", 4), \
+                patch.object(processor, "HISTORY_KEEP", 2):
+            for turn in range(2):
+                self.api.body = json.dumps(
+                    {"choices": [{"message": {"content": f"answer {turn}"}}]}).encode()
+                processor.respond(f"question {turn}")
+            # The third turn pushes past the limit and triggers a summary.
+            self.api.body = json.dumps(
+                {"choices": [{"message": {"content": "notes about earlier"}}]}).encode()
+            processor.respond("question 2")
+        # The summariser saw the dropped exchanges, not the persona prompt.
+        summary_request = self.api.requests[-1]["body"]["messages"]
+        self.assertEqual(summary_request[0]["content"], processor.SUMMARY_PROMPT)
+        self.assertIn("question 0", summary_request[1]["content"])
+        self.assertEqual(processor._summary, "notes about earlier")
+        self.assertEqual(len(processor._history), 2)
+        # ... and the next turn carries the summary instead of the raw history.
+        self.api.body = json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode()
+        processor.respond("question 3")
+        messages = self.api.requests[-1]["body"]["messages"]
+        self.assertEqual(messages[0]["content"], processor.SYSTEM_PROMPT)
+        self.assertIn("notes about earlier", messages[1]["content"])
+        self.assertNotIn("question 0", json.dumps(messages))
+
+    def test_memory_state_reports_the_conversation(self):
+        self.assertEqual(processor.history_state()["messages"], 0)
+        processor.respond("Remember this")
+        state = processor.history_state()
+        self.assertEqual(state["messages"], 2)
+        self.assertEqual(state["summary"], "")
+        self.assertFalse(state["summarising"])
+        self.assertEqual(state["limit"], processor.HISTORY_LIMIT)
+
+    def test_failed_summary_falls_back_to_truncation(self):
+        with patch.object(processor, "HISTORY_LIMIT", 4), \
+                patch.object(processor, "HISTORY_KEEP", 2):
+            for turn in range(2):
+                processor.respond(f"question {turn}")
+            with patch.object(processor, "_summarize", side_effect=RuntimeError("no")):
+                processor.respond("question 2")
+        self.assertEqual(processor._summary, "")
+        self.assertEqual(len(processor._history), 2)
+        self.assertFalse(processor._compacting)
+
+    def test_summary_is_discarded_if_the_conversation_was_reset(self):
+        captured = []
+        with patch.object(processor, "HISTORY_LIMIT", 4), \
+                patch.object(processor, "HISTORY_KEEP", 2), \
+                patch.object(processor, "_spawn", lambda target, args: captured.append((target, args))):
+            for turn in range(3):
+                processor.respond(f"question {turn}")
+        self.assertTrue(captured)
+        processor.reset_history()
+        target, args = captured[0]
+        with patch.object(processor, "_summarize", return_value="stale notes"):
+            target(*args)
+        self.assertEqual(processor._summary, "")
+        self.assertEqual(list(processor._history), [])
+
+    def test_summarising_can_be_disabled(self):
+        with patch.object(processor, "HISTORY_LIMIT", 4), \
+                patch.object(processor, "HISTORY_KEEP", 2), \
+                patch.object(processor, "HISTORY_SUMMARY", False), \
+                patch.object(processor, "_summarize", side_effect=AssertionError("called")):
+            for turn in range(3):
+                processor.respond(f"question {turn}")
+        self.assertEqual(processor._summary, "")
+        self.assertEqual(len(processor._history), 2)
+
+    def test_idle_conversations_are_forgotten(self):
+        processor.respond("Remember this")
+        self.assertTrue(processor._history)
+        with patch.object(processor, "HISTORY_IDLE_SECONDS", 60), \
+                patch.object(processor.time, "monotonic",
+                             return_value=processor._history_seen + 61):
+            processor.respond("Unrelated question")
+        # Only the new exchange survives the idle reset.
+        self.assertEqual(self.api.requests[-1]["body"]["messages"], [
+            {"role": "system", "content": processor.SYSTEM_PROMPT},
+            {"role": "user", "content": "Unrelated question"},
+        ])
+
+    def test_reset_history_clears_the_conversation(self):
+        processor.respond("Remember this")
+        with patch.object(processor, "_summary", "old notes"):
+            pass
+        self.assertEqual(processor.reset_history(), 2)
+        self.assertEqual(processor._summary, "")
+        self.assertEqual(list(processor._history), [])
+        processor.respond("Fresh start")
+        self.assertEqual(self.api.requests[-1]["body"]["messages"], [
+            {"role": "system", "content": processor.SYSTEM_PROMPT},
+            {"role": "user", "content": "Fresh start"},
+        ])
 
     def test_failed_and_cancelled_turns_leave_context_unchanged(self):
         processor.respond("Remember this")

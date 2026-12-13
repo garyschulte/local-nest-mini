@@ -30,12 +30,14 @@ Five things must be true on the network and on the Jetson before any of this
 works. None of them live in this repo, and each one produces a confusing
 failure when missing. See [Troubleshooting](#troubleshooting) for the symptoms.
 
-Throughout, substitute your own values:
+Throughout, substitute your own values. The addresses below are from the
+`192.0.2.0/24` documentation range and will not work as-is:
 
 ```sh
 NEST_MAC=aa:bb:cc:dd:ee:ff      # the speaker's MAC
-NEST_IP=192.168.8.174           # the speaker's address
-JETSON_IP=192.168.8.245         # this host
+NEST_IP=192.0.2.10              # the speaker's address
+JETSON_IP=192.0.2.2             # this host
+LAN=192.0.2.0/24                # your LAN subnet
 ```
 
 ### 1. DNS: point the Nest's Google lookups at the Jetson
@@ -105,7 +107,7 @@ outside its validity window, and *every* TLS handshake fails with
 ```sh
 sudo apt install chrony
 grep -nE '^port|^allow|^local' /etc/chrony/chrony.conf   # remove any "port 0"
-printf 'allow 192.168.8.0/24\nlocal stratum 10\n' | sudo tee -a /etc/chrony/chrony.conf
+printf 'allow %s\nlocal stratum 10\n' "$LAN" | sudo tee -a /etc/chrony/chrony.conf
 sudo systemctl restart chrony
 sudo ss -lunp | grep :123        # want 0.0.0.0:123, not 127.0.0.1:123
 chronyc tracking | head -3
@@ -521,7 +523,7 @@ Proxy log lines carry a `client` field, so with several speakers on one proxy
 you can tell which device is doing what:
 
 ```sh
-docker compose -f compose.jetson.yml logs nest-proxy | grep '"kind"' | grep 192.168.8.222
+docker compose -f compose.jetson.yml logs nest-proxy | grep '"kind"' | grep "$NEST_IP"
 ```
 
 ## Measured performance (AGX Xavier 32 GB)
@@ -547,6 +549,161 @@ TTS does not scale with threads: Pocket keeps about 2 cores busy regardless, so
 `FAST_TTS_THREADS=6` gains ~3% over 2. Use 3 and leave cores for ffmpeg and
 whisper. The real win available here is streaming the reply sentence-by-sentence
 (`LLM_STREAMING=1`), which cuts time-to-first-word rather than total time.
+
+### Pushing speech to a speaker (Cast)
+
+Voice turns are request/response: the speaker asks, the Jetson answers. To
+speak *unprompted* — timers, alarms, notifications — the Jetson acts as a Cast
+sender, launches the Default Media Receiver on the speaker and points it at a
+generated WAV. That works offline because `nest_relay.py` serves the receiver
+page and its SDK from disk.
+
+One-time setup, on the Jetson from the repo root:
+
+```sh
+bash host/setup-cast.sh          # caches the receiver SDK into data/cast/
+ls data/cast                     # three .js files
+```
+
+The script pins the SDK files by SHA-256 and fails if Google has changed them.
+
+Then in `.env`:
+
+```sh
+PLAYER_ENABLED=1
+CAST_HOSTS=192.0.2.10,192.0.2.11           # your speakers; the first is the default
+PUBLIC_BASE_URL=https://www.gstatic.com/tts
+```
+
+`CAST_HOSTS` connects to each speaker directly by IP on port 8009, using the
+speaker's own `eureka_info` for its identity, so no mDNS is needed. Without it
+the player falls back to mDNS discovery of the device named `CAST_NAME`.
+
+`PUBLIC_BASE_URL` is the address the **speaker** fetches audio from; the
+Jetson never fetches it. `https://www.gstatic.com/tts` looks odd but is the
+robust choice: AdGuard already points `www.gstatic.com` at the Jetson, the
+speaker already trusts the forged certificate for it (the receiver page itself
+loads from there), it is the same origin as the receiver page so there is no
+mixed content, and `nest_relay.py` serves `/tts/` on any host. A plain
+`http://<jetson-ip>:8099/tts` URL also reaches the files, but Chromium-based
+receivers may upgrade it to HTTPS, which port 8099 does not speak.
+
+Recreate the assistant and push something:
+
+```sh
+docker compose -f compose.jetson.yml up -d --force-recreate nest-assistant
+curl -s localhost:8099/announce -H 'content-type: application/json' \
+  -d "{\"text\":\"Hello from the Jetson.\",\"speaker\":\"$NEST_IP\"}" | jq
+```
+
+`speaker` takes an IP address or a Cast name and defaults to the first of
+`CAST_HOSTS`. The response reports the Cast player state, and the monitor shows
+the announcement as its own task.
+
+Skills push the same way with `skills.announce(text, speaker=...)`, which is
+what a timer skill would call when it fires.
+
+`PLAYER_ENABLED=1` does not change how voice turns are answered while
+`LLM_STREAMING=0`; native replies are unaffected.
+
+One limitation for timers: a skill does not know **which** speaker asked. The
+Assistant connection reaches `nest-s3` through the proxy's raw TCP tunnel, so
+the speaker's address is lost on the way. Announcing on the speaker that set a
+timer needs that identity carried through, which is not done yet.
+
+### Voice commands (skills)
+
+`app/skills.py` answers whole utterances locally, before the model is asked.
+That makes a command instant and deterministic instead of depending on the
+model to recognise it. One is built in — "forget this conversation", "start
+over", "clear your memory" — which resets the conversation without a model
+call.
+
+Matching is strict on purpose: the transcript is lowercased, stripped of
+punctuation and leading politeness, then must match a pattern **in full**. So
+"forget this conversation" is a command and "how do I forget a wifi network"
+is not.
+
+Add your own in a module and name it in `SKILL_MODULES`:
+
+```python
+# mystuff/weather.py
+import json, urllib.request
+from app import skills
+
+@skills.skill("weather", r"(what's|what is|how's|how is) the weather( like)?( today)?")
+def weather(match, text):
+    with urllib.request.urlopen("http://127.0.0.1:8080/now", timeout=3) as reply:
+        now = json.load(reply)
+    return f"It is {now['temp']} degrees and {now['sky']}."
+```
+
+```sh
+SKILL_MODULES=mystuff.weather
+```
+
+The handler returns the words to speak, or `None` to decline so the model
+answers after all. A handler that raises is logged as `skill_failed` and the
+question falls through to the model, so a broken skill cannot break the
+speaker. Pass `record=False` to `skills.skill` when the exchange should not
+join the conversation history.
+
+Loaded skills are listed at start-up and by `curl -s localhost:8099/memory | jq .skills`.
+Each use logs `skill_handled`.
+
+Skills run before the model and cannot see conversation context. For anything
+needing understanding — "what about tomorrow?" — use the model's tool calling
+(`app/web_tools.py`) instead, at the cost of a round trip.
+
+Timers and alarms need something this design does not yet have: a way for the
+speaker to start talking on its own. Voice turns are strictly request/response,
+so a skill can record a timer but nothing can announce it. That needs the Cast
+path (`PLAYER_ENABLED`), which is off in this deployment.
+
+### Conversation memory
+
+`app/processor.py` keeps the dialogue so follow-up questions work, which costs
+prefill on every turn. Three settings control it, all usable from `.env`:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `HISTORY_LIMIT` | 50 | messages (25 exchanges) before trimming |
+| `HISTORY_KEEP` | 8 | messages kept when a trim happens |
+| `HISTORY_IDLE_SECONDS` | 900 | forget the conversation after this much silence; 0 disables |
+| `HISTORY_SUMMARY` | 1 | summarise what is trimmed instead of discarding it |
+
+When the limit is reached the oldest messages are **summarised**, not thrown
+away: a background call asks the model to condense them into at most five
+sentences, which then rides along as a short system message. Durable facts and
+unresolved requests survive; greetings and closed questions do not.
+
+The summary call runs off the voice path, after the reply has gone to
+text-to-speech, so it does not delay an answer. With
+`OLLAMA_NUM_PARALLEL=1` it could still collide with a question asked
+immediately afterwards; the roughly 2.5 s of speech synthesis usually covers
+it. If a summary fails or is already running, the oldest messages are simply
+dropped, so a voice turn is never blocked by it. Set `HISTORY_SUMMARY=0` for
+plain truncation.
+
+Trimming happens in chunks rather than one message at a time, and that matters
+more than the limit itself. Ollama caches the prompt prefix, so an
+append-only history costs almost nothing per turn. A rolling window changes the
+*first* message on every turn, voids the cache, and forces a full reprocess —
+about 4 s per turn at the Xavier's ~390 tok/s once the window is full.
+Dropping back to `HISTORY_KEEP` pays that cost once every few turns instead.
+
+The idle reset matters just as much for a voice assistant, where questions
+hours apart are not one conversation.
+
+Inspect or clear it:
+
+```sh
+curl -s localhost:8099/memory | jq            # message count, current summary, settings
+curl -s localhost:8099/reset -X POST -d '{}'  # forget everything
+```
+
+Each compaction logs `history_compacted` with how many messages were dropped
+and whether a summary was produced; failures log `history_compact_failed`.
 
 Tell the model to answer in one or two sentences — fewer tokens is the largest
 single speed lever, since both LLM and TTS cost scale with reply length.
@@ -611,12 +768,31 @@ Its control-plane state did not survive the power cycle. See
 Recovery without touching the other speakers is the `init` profile under
 [Onboarding an additional speaker](#onboarding-an-additional-speaker).
 
+### `/announce` plays nothing
+
+Work along the chain, watching the proxy filtered to that speaker:
+
+```sh
+docker compose -f compose.jetson.yml logs -f nest-proxy | grep '"kind"' | grep "$NEST_IP"
+```
+
+- **The response says `Cast device not found` or times out** — the Jetson
+  cannot reach the speaker on port 8009. Check `curl -s http://<ip>:8008/setup/eureka_info`.
+- **`local_cast_error`** — `data/cast/` is missing the SDK; run
+  `host/setup-cast.sh`.
+- **The receiver loads but no `tts_served`** — the speaker cannot fetch
+  `PUBLIC_BASE_URL`. Check it is the `https://www.gstatic.com/tts` form.
+- **An `upstream_blocked` line for `clients3.google.com/cast/chromecast/device/app`**
+  — the speaker wants the receiver app's registration before launching it.
+  That is the same pattern as the base config: capture it once and serve it
+  locally.
+
 ### Which speaker made that request?
 
 Proxy log lines carry a `client` field. Filter on the speaker's address:
 
 ```sh
-docker compose -f compose.jetson.yml logs nest-proxy | grep '"kind"' | grep 192.168.8.222
+docker compose -f compose.jetson.yml logs nest-proxy | grep '"kind"' | grep "$NEST_IP"
 ```
 
 ### `/health` returns 503

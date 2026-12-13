@@ -6,9 +6,9 @@
 #
 # Settings (LLM_*, ASSISTANT_LANG, ...) come from .env in this directory.
 # The Nest connects on 443/80; the proxy listens on 18445/18081. Redirect them
-# for the Nest only, on the Jetson host (replace the address):
-#   sudo iptables -t nat -A PREROUTING -s 192.168.8.174 -p tcp --dport 443 -j REDIRECT --to-ports 18445
-#   sudo iptables -t nat -A PREROUTING -s 192.168.8.174 -p tcp --dport 80  -j REDIRECT --to-ports 18081
+# for the Nest only, on the Jetson host, matching its MAC (see docs/jetson.md):
+#   sudo iptables -t nat -A PREROUTING -m mac --mac-source $NEST_MAC -p tcp --dport 443 -j REDIRECT --to-ports 18445
+#   sudo iptables -t nat -A PREROUTING -m mac --mac-source $NEST_MAC -p tcp --dport 80  -j REDIRECT --to-ports 18081
 
 x-runtime: &runtime
   image: localhost/local-nest-mini:jetson
@@ -60,6 +60,12 @@ services:
       FAST_TTS_DIR: /app/models/fast-tts
       LISTEN_HOST: 0.0.0.0
       LISTEN_PORT: "8099"
+      # Conversation memory. Trimming in chunks keeps the LLM's prompt cache
+      # valid; a rolling window would void it every turn. See docs/jetson.md.
+      HISTORY_LIMIT: ${HISTORY_LIMIT:-50}
+      HISTORY_KEEP: ${HISTORY_KEEP:-8}
+      HISTORY_IDLE_SECONDS: ${HISTORY_IDLE_SECONDS:-900}
+      HISTORY_SUMMARY: ${HISTORY_SUMMARY:-1}
       MONITOR_ENABLED: "1"
       MONITOR_HOST: 0.0.0.0
       MONITOR_PORT: "53412"

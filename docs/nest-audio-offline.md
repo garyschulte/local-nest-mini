@@ -141,7 +141,8 @@ a failing boot.
   ```sh
   docker compose -f compose.jetson.yml logs --no-log-prefix --since 10m nest-proxy \
     | grep '^{' \
-    | jq -r 'select(.client=="192.168.8.222" and .kind=="upstream_blocked") | "\(.host)\t\(.path)"' \
+    | jq -r --arg ip "$NEST_IP" \
+        'select(.client==$ip and .kind=="upstream_blocked") | "\(.host)\t\(.path)"' \
     | sort | uniq -c | sort -rn
   ```
 

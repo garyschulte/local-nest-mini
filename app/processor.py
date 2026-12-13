@@ -12,7 +12,7 @@ from urllib.request import Request, urlopen
 from .tasks import TASKS, TaskCancelled
 from .telemetry import combine_usage, text_usage
 from .sentences import LineBuffer
-from . import web_tools, responses_api
+from . import skills, web_tools, responses_api
 
 
 LOCAL_SPEECH_RULES = """- Use only the request's language and script; translate or transliterate every foreign term, name, abbreviation, and letter into that language.
@@ -37,7 +37,22 @@ You are a voice assistant named Laylo (pronounced "lejlo"). Respond quickly, bri
 """
 
 LLM_TIMEOUT = 300
-HISTORY_LIMIT = 50
+HISTORY_LIMIT = int(os.environ.get("HISTORY_LIMIT", "50"))
+# Trim in chunks, not one message at a time. A rolling window changes the start
+# of every request, which invalidates the model's prompt cache and makes it
+# reprocess the whole conversation on each turn; dropping back to HISTORY_KEEP
+# leaves the prefix stable for many turns and pays the cost only occasionally.
+HISTORY_KEEP = int(os.environ.get("HISTORY_KEEP", "8"))
+# Questions far apart in time are not one conversation. 0 disables the reset.
+HISTORY_IDLE_SECONDS = float(os.environ.get("HISTORY_IDLE_SECONDS", "900"))
+# Summarise what is trimmed instead of discarding it. The summary replaces the
+# dropped messages, so old context survives in a few sentences rather than
+# being lost. 0 falls back to plain truncation.
+HISTORY_SUMMARY = os.environ.get("HISTORY_SUMMARY", "1").strip().lower() in {"1", "true", "yes"}
+SUMMARY_PROMPT = """Condense this conversation into notes for a voice assistant's memory.
+Keep durable facts, names, numbers, stated preferences, and anything the user asked for that is still unresolved.
+Drop greetings, filler, and questions that were answered and closed.
+Write at most five short plain-text sentences. No markdown, no preamble."""
 MAX_TOOL_CALLS = 5
 TOOL_INSTRUCTIONS = """
 
@@ -49,8 +64,130 @@ TOOL_INSTRUCTIONS = """
 - After using the budget, answer using available evidence and say briefly if something could not be verified.
 - Keep the final answer suitable for speech; name a source when helpful, without reading URLs aloud.
 """
-_history = deque(maxlen=HISTORY_LIMIT)
-_conversation_lock = threading.Lock()
+_history = deque()
+_history_seen = 0.0
+_summary = ""
+_compacting = False
+# Bumped whenever the conversation is abandoned, so a summary that was already
+# in flight is discarded instead of being applied to a fresh conversation.
+_generation = 0
+_conversation_lock = threading.RLock()
+
+
+def _forget() -> int:
+    """Drop the conversation. Caller holds the lock."""
+    global _summary, _generation
+    dropped = len(_history)
+    _history.clear()
+    _summary = ""
+    _generation += 1
+    return dropped
+
+
+def reset_history() -> int:
+    """Forget the conversation. Returns how many messages were dropped."""
+    with _conversation_lock:
+        return _forget()
+
+
+@skills.skill("forget",
+              r"(forget|clear|reset|wipe)( this| our| the| your)?"
+              r"( conversation| chat| memory| context| history)"
+              r"|start (over|again)|new conversation",
+              record=False)
+def _forget_skill(match, text):
+    _forget()
+    return "Okay, I have forgotten our conversation."
+
+
+def history_state() -> dict:
+    """Current conversation memory, for the /memory endpoint."""
+    with _conversation_lock:
+        return {"messages": len(_history), "summary": _summary,
+                "summarising": _compacting, "limit": HISTORY_LIMIT,
+                "keep": HISTORY_KEEP, "summary_enabled": HISTORY_SUMMARY,
+                "idle_seconds": HISTORY_IDLE_SECONDS}
+
+
+def _expire_history(now: float) -> None:
+    global _history_seen
+    if (_history or _summary) and HISTORY_IDLE_SECONDS > 0 \
+            and now - _history_seen > HISTORY_IDLE_SECONDS:
+        _forget()
+    _history_seen = now
+
+
+def _plan_trim():
+    """Decide what to drop. Caller holds the lock; the work runs outside it."""
+    global _compacting
+    if len(_history) <= HISTORY_LIMIT:
+        return None
+    excess = len(_history) - max(0, HISTORY_KEEP)
+    # Truncate immediately when summarising is off, or when one is already in
+    # flight: queueing work behind a slow summary would let history grow.
+    if not HISTORY_SUMMARY or _compacting:
+        for _ in range(excess):
+            _history.popleft()
+        return None
+    _compacting = True
+    return list(_history)[:excess], _summary, excess, _generation
+
+
+def _spawn(target, args) -> None:
+    threading.Thread(target=target, args=args, name="history-compact", daemon=True).start()
+
+
+def _compact(dropped, previous, count, generation) -> None:
+    """Replace the oldest messages with a summary. Runs off the voice path."""
+    global _summary, _compacting
+    try:
+        text = _summarize(dropped, previous)
+    except Exception as exc:
+        text = ""
+        print(json.dumps({"kind": "history_compact_failed", "error": str(exc)[-500:]}), flush=True)
+    with _conversation_lock:
+        try:
+            if generation != _generation:
+                return  # The conversation was reset while we were summarising.
+            for _ in range(min(count, len(_history))):
+                _history.popleft()
+            if text:
+                _summary = text
+            print(json.dumps({"kind": "history_compacted", "dropped": count,
+                              "kept": len(_history), "summarised": bool(text),
+                              "summary_chars": len(text)}), flush=True)
+        finally:
+            _compacting = False
+
+
+def _summarize(dropped, previous) -> str:
+    base_url = os.environ.get("LLM_BASE_URL", "").strip().rstrip("/")
+    model = os.environ.get("LLM_MODEL", "").strip()
+    if not base_url or not model:
+        raise RuntimeError("LLM_BASE_URL and LLM_MODEL must be configured")
+    transcript = "\n".join(f"{message['role']}: {message['content']}" for message in dropped
+                           if isinstance(message.get("content"), str) and message["content"].strip())
+    if not transcript:
+        return ""
+    if previous:
+        transcript = f"Notes so far:\n{previous}\n\nNewer exchanges:\n{transcript}"
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    api_key = os.environ.get("LLM_API_KEY", "").strip()
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    payload = {"model": model}
+    if _api_style(base_url) == "responses":
+        payload.update(instructions=SUMMARY_PROMPT, store=False,
+                       input=[{"role": "user", "content": transcript}])
+        message = _responses_completion(base_url, payload, headers)
+    else:
+        payload["messages"] = [{"role": "system", "content": SUMMARY_PROMPT},
+                               {"role": "user", "content": transcript}]
+        message = _chat_completion(base_url, payload, headers)
+    text = (message or {}).get("content")
+    if not isinstance(text, str) or not text.strip():
+        raise RuntimeError("summary was empty")
+    return text.strip()
 
 
 def streaming_enabled(*, default=False) -> bool:
@@ -76,8 +213,19 @@ def respond(text: str, *, on_sentence=None, check=None, task_id=None) -> str:
         with _conversation_lock:
             if check:
                 check()
+            _expire_history(time.monotonic())
+            handled = skills.handle(text)
+            if handled is not None:
+                _name, reply, record = handled
+                if record:
+                    _history.extend(({"role": "user", "content": text},
+                                     {"role": "assistant", "content": reply}))
+                return reply
             user_message = {"role": "user", "content": text}
-            messages = [*list(_history)[-(HISTORY_LIMIT - 1):], user_message]
+            messages = [*_history, user_message]
+            if _summary:
+                messages.insert(0, {"role": "system",
+                                    "content": f"Summary of earlier conversation:\n{_summary}"})
             if task_id is not None:
                 reply = _request_response(messages, on_sentence=on_sentence, check=check, task_id=task_id)
             elif on_sentence is None and check is None:
@@ -88,7 +236,10 @@ def respond(text: str, *, on_sentence=None, check=None, task_id=None) -> str:
                 check()
             # Failed/cancelled requests and spoken diagnostics are not chat context.
             _history.extend((user_message, {"role": "assistant", "content": reply}))
-            return reply
+            pending = _plan_trim()
+        if pending:
+            _spawn(_compact, pending)
+        return reply
     except TaskCancelled:
         raise
     except Exception as exc:

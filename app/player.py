@@ -1,8 +1,17 @@
-"""Play generated WAV files on the selected Cast device."""
+"""Play generated WAV files on Cast devices.
 
+The default speaker is the first of CAST_HOSTS, connected to directly by IP,
+or else the mDNS device named CAST_NAME. player_for() returns a player for any
+other speaker, by IP address or by name, each with its own connection.
+"""
+
+import ipaddress
+import json
 import os
 import threading
 import time
+import urllib.request
+import uuid
 
 from .tasks import TASKS, TaskCancelled
 
@@ -11,13 +20,38 @@ ENABLED = os.environ.get("PLAYER_ENABLED", "0").lower() in {"1", "true", "yes"}
 TIMEOUT = float(os.environ.get("CAST_TIMEOUT", "10"))
 DISCOVERY_TIMEOUT = float(os.environ.get("CAST_DISCOVERY_TIMEOUT", "3"))
 CONNECT_TIMEOUT = float(os.environ.get("CAST_CONNECT_TIMEOUT", "3"))
+# Speakers reached by IP: no mDNS needed, which matters on networks where
+# multicast does not cross into containers or between Wi-Fi bands.
+CAST_HOSTS = [host.strip() for host in os.environ.get("CAST_HOSTS", "").split(",") if host.strip()]
+CAST_PORT = 8009
+
+
+def _describe(host):
+    """(uuid, model, name) from the speaker's own setup API, with a fallback."""
+    try:
+        with urllib.request.urlopen(f"http://{host}:8008/setup/eureka_info",
+                                    timeout=CONNECT_TIMEOUT) as reply:
+            info = json.load(reply)
+        return uuid.UUID(info["ssdp_udn"]), None, info.get("name") or host
+    except (OSError, ValueError, KeyError, TypeError):
+        return uuid.uuid5(uuid.NAMESPACE_DNS, host), None, host
+
+
+def _is_address(value):
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return True
 
 
 class _Player:
-    def __init__(self):
+    def __init__(self, host=None, name=None):
         self._lock = threading.Lock()
         self._cast = None
         self._browser = None
+        self.host = host
+        self.name = name
 
     def available(self):
         try:
@@ -31,11 +65,18 @@ class _Player:
             return self._cast
         import pychromecast
 
+        if self.host:
+            cast = pychromecast.get_chromecast_from_host(
+                (self.host, CAST_PORT, *_describe(self.host)), tries=1, timeout=CONNECT_TIMEOUT)
+            cast.wait(timeout=CONNECT_TIMEOUT)
+            self._cast = cast
+            return cast
+        name = self.name or CAST_NAME
         casts, browser = pychromecast.get_chromecasts(timeout=DISCOVERY_TIMEOUT)
-        cast = next((item for item in casts if item.name == CAST_NAME), None)
+        cast = next((item for item in casts if item.name == name), None)
         if cast is None:
             pychromecast.discovery.stop_discovery(browser)
-            raise RuntimeError(f"Cast device not found: {CAST_NAME}")
+            raise RuntimeError(f"Cast device not found: {name}")
         cast.wait(timeout=CONNECT_TIMEOUT)
         self._cast = cast
         self._browser = browser
@@ -146,4 +187,19 @@ class _Player:
                 self._cast = None
 
 
-PLAYER = _Player()
+PLAYER = _Player(host=CAST_HOSTS[0]) if CAST_HOSTS else _Player()
+_PLAYERS = {CAST_HOSTS[0]: PLAYER} if CAST_HOSTS else {}
+_PLAYERS_LOCK = threading.Lock()
+
+
+def player_for(speaker=None):
+    """The player for a speaker given by IP address or Cast name; None is the default."""
+    if not speaker or not str(speaker).strip():
+        return PLAYER
+    key = str(speaker).strip()
+    with _PLAYERS_LOCK:
+        found = _PLAYERS.get(key)
+        if found is None:
+            found = _Player(host=key) if _is_address(key) else _Player(name=key)
+            _PLAYERS[key] = found
+        return found

@@ -22,7 +22,7 @@ class OfflineRoutingTest(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def hello(self, host, client="192.168.8.174"):
+    def hello(self, host, client="192.0.2.10"):
         server = SimpleNamespace(address=None, sni=None)
         data = SimpleNamespace(client_hello=SimpleNamespace(sni=host),
                                context=SimpleNamespace(server=server,
@@ -237,8 +237,8 @@ class OfflineRoutingTest(unittest.TestCase):
 
     def test_logs_carry_the_client_address(self):
         with patch.object(nest_relay, "log") as log:
-            self.hello("connectivitycheck.gstatic.com", client="192.168.8.222")
-        self.assertEqual(log.call_args_list[0].kwargs["client"], "192.168.8.222")
+            self.hello("connectivitycheck.gstatic.com", client="192.0.2.11")
+        self.assertEqual(log.call_args_list[0].kwargs["client"], "192.0.2.11")
         with patch.object(nest_relay, "log") as log:
             self.request("play.googleapis.com", "/media")
         blocked = [c for c in log.call_args_list if c.args and c.args[0] == "upstream_blocked"]

@@ -23,8 +23,9 @@ from .monitor import start_monitor
 from .fast_tts import FastTTS, MODELS as FAST_TTS_MODELS
 from .live_turn import LiveTurns
 from .omnivoice_tts import MODEL as OMNIVOICE_MODEL_NAME
-from .player import PLAYER
-from .processor import respond, streaming_enabled
+from .player import PLAYER, player_for
+from .processor import history_state, reset_history, respond, streaming_enabled
+from . import skills
 from .reply_stream import ReplyStreams
 from .omnivoice_stream import NativeStreamError, stream_lines
 from .tasks import TASKS, TaskCancelled
@@ -564,6 +565,37 @@ def _task_id(query, data=None):
     return raw[:200] or None
 
 
+def announce(text, lang="en", speaker=None, task_id=None):
+    """Speak on a speaker unprompted, over Cast, in any OUTPUT_MODE.
+
+    Voice turns can only answer a question; this is the only way to start
+    speaking on our own, which timers and alarms need. speaker is an IP
+    address or Cast name; None is the default (first of CAST_HOSTS).
+    """
+    text = (text or "").strip()
+    if not text:
+        raise ValueError("text is required")
+    if not PLAYER_ENABLED:
+        raise RuntimeError("Cast playback is disabled; set PLAYER_ENABLED=1")
+    task_id = _ensure_task(task_id, source="announce", speaker=speaker or "default")
+    TASKS.start(task_id, "tts", text=text, lang=lang)
+    audio = synthesize(text, lang, task_id)
+    urls = tts_urls(audio)
+    TASKS.finish(task_id, "tts", audio_url=urls["audio_url"])
+    TASKS.start(task_id, "output", transport="cast", speaker=speaker or "default")
+    try:
+        played = player_for(speaker).play(urls["audio_url"], task_id)
+    except TaskCancelled as exc:
+        TASKS.stage(task_id, "output", "interrupted", error=str(exc))
+        raise
+    except Exception as exc:
+        _fail(task_id, "output", exc)
+        raise
+    TASKS.finish(task_id, "output", **played)
+    return {"text": text, "lang": lang, "speaker": speaker or "default",
+            "task_id": task_id, **urls, "player": played}
+
+
 def _ensure_task(task_id, **meta):
     task_id = task_id or uuid.uuid4().hex
     if not TASKS.exists(task_id):
@@ -686,6 +718,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200 if all(checks.values()) else 503,
                        {"ok": all(checks.values()), "checks": checks})
             return
+        if path == "/memory":
+            self._json(200, {**history_state(), "skills": skills.names()})
+            return
         if path == "/models":
             self._json(200, {
                 "stt": str(STT_MODEL),
@@ -798,6 +833,10 @@ class Handler(BaseHTTPRequestHandler):
                     TASKS.finish(task_id, "output", **meta)
                 self._json(200, {"task_id": task_id})
                 return
+            if path == "/reset":
+                dropped = reset_history()
+                self._json(200, {"reset": True, "messages": dropped})
+                return
             if path == "/process":
                 task_id = _ensure_task(task_id, source="http", final_stage="process")
                 text = str(data.get("input", "")).strip()
@@ -807,6 +846,12 @@ class Handler(BaseHTTPRequestHandler):
                 TASKS.check(task_id)
                 TASKS.finish(task_id, stage, input=text, response=response)
                 self._json(200, {"input": text, "response": response, "task_id": task_id})
+                return
+            if path == "/announce":
+                stage = "output"
+                result = announce(str(data.get("text", "")), str(data.get("lang", "en")),
+                                  str(data.get("speaker", "")).strip() or None, task_id)
+                self._json(200, result)
                 return
             if path == "/speak":
                 task_id = _ensure_task(task_id, source="http")
@@ -907,6 +952,9 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     TASKS.enable_history(DATA_DIR / "pipeline-history.sqlite3")
+    skills.set_announcer(announce)
+    skills.load_modules()
+    print(f"voice commands: {', '.join(skills.names())}", flush=True)
     if TTS_BACKEND == "silero_pocket":
         FAST_TTS.warm()
     if voice_live_enabled():
