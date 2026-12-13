@@ -382,6 +382,61 @@ router's WAN reject rule, or none of the above applies to it.
 `PROXY_HTTPS_PORT`, `PROXY_HTTP_PORT` and `PROXY_FLOW_FILE` are what make a
 second proxy possible; each instance needs its own flow file.
 
+## Pinned control-plane hosts and reboots
+
+A speaker that is already running tolerates its control-plane hosts failing. A
+speaker that has just booted does not: it will not accept a voice turn until
+they succeed, and the initialised state does **not** survive a power cycle.
+Observed on a Nest Audio — working offline, rebooted, then stuck on
+`homeplatformmesh-pa.googleapis.com` with "Sorry, something is not right".
+
+The hosts involved so far:
+
+| Host | Decryptable | Notes |
+| --- | --- | --- |
+| `lycraservice-pa.googleapis.com` | yes | Nest cloud platform `.../LycraService/Update` |
+| `play.googleapis.com` | no, pins | rejects the forged chain outright |
+| `homeplatformmesh-pa.googleapis.com` | no, pins | disconnects mid-handshake |
+
+The pinned ones cannot be spoofed. We cannot decrypt them, so we cannot learn
+their protocol, so the `app/bootstrap.py` approach used for `googleoauthtoken`
+is not available. Two knobs exist instead, both set in `.env` and applied to
+`nest-proxy`:
+
+```sh
+# Refuse at the TCP layer instead of offering a certificate the device rejects.
+BLACKHOLE_HOSTS=homeplatformmesh-pa.googleapis.com,play.googleapis.com
+
+# Or: tunnel them to real Google undecrypted, even with upstream otherwise off.
+PASSTHROUGH_ALWAYS=1
+PASSTHROUGH_HOSTS=play.googleapis.com,homeplatformmesh-pa.googleapis.com
+```
+
+`BLACKHOLE_HOSTS` is the one to try first, and it costs nothing if it fails.
+The theory is that a client treats a certificate error as a fault worth
+retrying forever, but a dead connection as "offline, carry on degraded".
+Blackholed hosts are routed to `127.0.0.1:1`, which never listens, so the
+connection is dropped before any certificate is sent. It is checked before
+`PASSTHROUGH_HOSTS`, and the Assistant route still wins over both.
+
+`PASSTHROUGH_ALWAYS=1` is the fallback that is known to work, at the cost of
+two permanently open encrypted tunnels to Google whose contents are not
+visible. Voice stays entirely local, every decryptable host stays blocked, and
+the firmware hosts remain unreachable.
+
+Restart the proxy after changing either:
+
+```sh
+docker compose -f compose.jetson.yml up -d --force-recreate nest-proxy
+```
+
+Proxy log lines carry a `client` field, so with several speakers on one proxy
+you can tell which device is doing what:
+
+```sh
+docker compose -f compose.jetson.yml logs nest-proxy | grep '"kind"' | grep 192.168.8.222
+```
+
 ## Measured performance (AGX Xavier 32 GB)
 
 Per voice turn, `gemma4:e4b` loaded and warm:
@@ -461,6 +516,21 @@ same list.
 
 A tight loop of `generate_204` every ~3 s with nothing else is the same
 symptom: the speaker is stuck re-checking connectivity instead of proceeding.
+
+### A speaker worked, then stopped after a reboot
+
+Its control-plane state did not survive the power cycle. See
+[Pinned control-plane hosts and reboots](#pinned-control-plane-hosts-and-reboots).
+Recovery without touching the other speakers is the `init` profile under
+[Onboarding an additional speaker](#onboarding-an-additional-speaker).
+
+### Which speaker made that request?
+
+Proxy log lines carry a `client` field. Filter on the speaker's address:
+
+```sh
+docker compose -f compose.jetson.yml logs nest-proxy | grep '"kind"' | grep 192.168.8.222
+```
 
 ### `/health` returns 503
 

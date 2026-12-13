@@ -21,10 +21,12 @@ class OfflineRoutingTest(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def hello(self, host):
+    def hello(self, host, client="192.168.8.174"):
         server = SimpleNamespace(address=None, sni=None)
         data = SimpleNamespace(client_hello=SimpleNamespace(sni=host),
-                               context=SimpleNamespace(server=server), ignore_connection=False)
+                               context=SimpleNamespace(server=server,
+                                                       client=SimpleNamespace(peername=(client, 44321))),
+                               ignore_connection=False)
         nest_relay.NestRelay().tls_clienthello(data)
         return data
 
@@ -170,6 +172,43 @@ class OfflineRoutingTest(unittest.TestCase):
             finally:
                 with patch.dict(os.environ, {"PASSTHROUGH_HOSTS": ""}):
                     importlib.reload(nest_relay)
+
+    def test_blackholed_hosts_get_no_certificate_and_a_dead_tunnel(self):
+        host = "homeplatformmesh-pa.googleapis.com"
+        with patch.object(nest_relay, "BLACKHOLE_HOSTS", (host,)), \
+                patch.object(nest_relay, "PASSTHROUGH_HOSTS", (host,)), \
+                patch.object(nest_relay, "ALLOW_GOOGLE_UPSTREAM", True):
+            data = self.hello(host)
+            # Refusal wins over passthrough, and never reaches Google.
+            self.assertTrue(data.ignore_connection)
+            self.assertEqual(data.context.server.address, ("127.0.0.1", 1))
+        # The Assistant route still takes precedence over a blackhole entry.
+        with patch.object(nest_relay, "BLACKHOLE_HOSTS", ("assistant-s3-pa.googleapis.com",)):
+            self.assertEqual(self.hello("assistant-s3-pa.googleapis.com").context.server.address,
+                             ("127.0.0.1", 18444))
+
+    def test_passthrough_always_tunnels_without_general_upstream(self):
+        hosts = ("play.googleapis.com", "homeplatformmesh-pa.googleapis.com")
+        with patch.object(nest_relay, "PASSTHROUGH_HOSTS", hosts), \
+                patch.object(nest_relay, "PASSTHROUGH_ALWAYS", True):
+            for host in hosts:
+                data = self.hello(host)
+                self.assertTrue(data.ignore_connection)
+                self.assertEqual(data.context.server.address, (host, 443))
+            # Only the listed hosts; everything else stays blocked offline.
+            data = self.hello("clients3.google.com")
+            self.assertFalse(data.ignore_connection)
+            self.assertEqual(data.context.server.address, ("blocked.invalid", 443))
+
+    def test_logs_carry_the_client_address(self):
+        with patch.object(nest_relay, "log") as log:
+            self.hello("connectivitycheck.gstatic.com", client="192.168.8.222")
+        self.assertEqual(log.call_args_list[0].kwargs["client"], "192.168.8.222")
+        with patch.object(nest_relay, "log") as log:
+            self.request("play.googleapis.com", "/media")
+        blocked = [c for c in log.call_args_list if c.args and c.args[0] == "upstream_blocked"]
+        self.assertTrue(blocked)
+        self.assertIn("client", blocked[0].kwargs)
 
     def test_reverse_proxy_preserves_original_sni_for_local_routing(self):
         flow = tflow.tflow()

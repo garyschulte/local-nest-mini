@@ -36,6 +36,15 @@ BLOCK_HOSTS = ('dl.google.com', 'ota.googlezip.net', 'redirector.gvt1.com', 'upd
 # The Nest blocks on these before it will start a voice turn.
 PASSTHROUGH_HOSTS = tuple(part.strip().lower() for part in os.environ.get(
     'PASSTHROUGH_HOSTS', 'play.googleapis.com').split(',') if part.strip())
+# Tunnel the pinned hosts even with Google upstream otherwise disabled. A Nest
+# needs them at boot; without them it never finishes starting up.
+PASSTHROUGH_ALWAYS = os.environ.get('PASSTHROUGH_ALWAYS', '0') == '1'
+# Hosts refused at the TCP layer instead of being offered a forged certificate.
+# A pinned client reads a certificate error as a fault and retries forever; a
+# dead connection may read as "offline" and let it carry on degraded. Checked
+# before PASSTHROUGH_HOSTS, so a host listed in both is refused.
+BLACKHOLE_HOSTS = tuple(part.strip().lower() for part in os.environ.get(
+    'BLACKHOLE_HOSTS', '').split(',') if part.strip())
 ASSISTANT_URL = os.environ.get('ASSISTANT_URL', 'http://127.0.0.1:8099').rstrip('/')
 ASSISTANT_ENABLED = os.environ.get('ASSISTANT_ENABLED', '1').lower() in {'1', 'true', 'yes'}
 ASSISTANT_LANG = os.environ.get('ASSISTANT_LANG', 'auto')
@@ -96,6 +105,11 @@ def log(kind, **fields):
     with (LOGS / 'proxy-events.jsonl').open('a') as out:
         out.write(line + '\n')
     print(line, flush=True)
+
+
+def peer_ip(conn):
+    peer = getattr(conn, 'peername', None)
+    return peer[0] if isinstance(peer, (tuple, list)) and peer else ''
 
 
 def allowed(host):
@@ -163,27 +177,38 @@ def assistant_query(audio, flow_id, byte_count, segment_sizes, received=None):
 class NestRelay:
     def tls_clienthello(self, data: tls.ClientHelloData):
         host = (data.client_hello.sni or '').lower().rstrip('.')
-        log('client_hello', host=host)
+        client = peer_ip(getattr(data.context, 'client', None))
+        log('client_hello', host=host, client=client)
         if ASSISTANT_ENABLED and OUTPUT_MODE == 'native' and host == 'assistant-s3-pa.googleapis.com':
             data.context.server.address = ('127.0.0.1', S3_SERVER_PORT)
             data.ignore_connection = True
-            log('s3_local_route', host=host, port=S3_SERVER_PORT)
+            log('s3_local_route', host=host, port=S3_SERVER_PORT, client=client)
+            return
+        if host in BLACKHOLE_HOSTS:
+            # Port 1 never listens, so the tunnel fails to connect and the
+            # client is dropped without ever seeing a certificate.
+            data.context.server.address = ('127.0.0.1', 1)
+            data.ignore_connection = True
+            log('blackholed', host=host, client=client)
             return
         # Reverse-proxy connections are established lazily, after this event.
         # No DNS change is made for the PC itself, so this resolves upstream.
-        upstream_host = (host if (allowed(host) and ALLOW_GOOGLE_UPSTREAM) or upstream_allowed(host)
-                         else 'blocked.invalid')
+        tunnel = host in PASSTHROUGH_HOSTS and (ALLOW_GOOGLE_UPSTREAM or PASSTHROUGH_ALWAYS)
+        upstream_host = (host if (allowed(host) and ALLOW_GOOGLE_UPSTREAM)
+                         or upstream_allowed(host) or tunnel else 'blocked.invalid')
         data.context.server.address = (upstream_host, 443)
         data.context.server.sni = upstream_host
-        if host in PASSTHROUGH_HOSTS and ALLOW_GOOGLE_UPSTREAM:
+        if tunnel:
             data.ignore_connection = True
-            log('passthrough', host=host)
+            log('passthrough', host=host, client=client)
 
     def tls_established_client(self, data: tls.TlsData):
-        log('tls_accepted', host=data.context.client.sni or '')
+        log('tls_accepted', host=data.context.client.sni or '',
+            client=peer_ip(data.context.client))
 
     def tls_failed_client(self, data: tls.TlsData):
-        log('tls_rejected', host=data.context.client.sni or '', error=str(data.context.client.error))
+        log('tls_rejected', host=data.context.client.sni or '',
+            error=str(data.context.client.error), client=peer_ip(data.context.client))
 
     def requestheaders(self, flow: http.HTTPFlow):
         path_only = flow.request.path.split('?', 1)[0]
@@ -224,11 +249,12 @@ class NestRelay:
             flow.request.host = flow.client_conn.sni
         host = flow.request.host.lower().rstrip('.')
         path = flow.request.path.split('?', 1)[0]
+        client = peer_ip(flow.client_conn)
         if not ALLOW_GOOGLE_UPSTREAM and upstream_allowed(host, path):
             # Connection opens lazily to the address tls_clienthello chose.
             flow.server_conn.address = (host, 443 if flow.client_conn.tls else 80)
             flow.server_conn.sni = host
-            log('upstream_allowed', host=host, path=path, method=flow.request.method)
+            log('upstream_allowed', host=host, path=path, method=flow.request.method, client=client)
             return
         if not ALLOW_GOOGLE_UPSTREAM:
             asset = local_asset(host, path, DATA_DIR)
@@ -246,7 +272,7 @@ class NestRelay:
                     log('local_cast_asset', host=host, path=path, bytes=len(body))
             elif host in {'connectivitycheck.gstatic.com', 'clients1.google.com'} and path == '/generate_204':
                 flow.response = http.Response.make(204, b'', {'alt-svc': 'clear'})
-                log('local_connectivity', host=host, path=path)
+                log('local_connectivity', host=host, path=path, client=client)
             elif OFFLINE_BOOTSTRAP_ENABLED and host == 'clients3.google.com' and path == '/cast/orchestration/googleoauthtoken':
                 try:
                     body = load_token_response(DATA_DIR)
@@ -261,12 +287,12 @@ class NestRelay:
             else:
                 flow.response = http.Response.make(503, b'Google upstream disabled; local processing only\n',
                     {'content-type': 'text/plain', 'alt-svc': 'clear'})
-                log('upstream_blocked', host=host, path=path)
+                log('upstream_blocked', host=host, path=path, client=client)
             return
         blocked = (not allowed(host) or host in BLOCK_HOSTS or
                    path.lower().endswith(('.zip', '.bin', '.img', '.crx')) or
                    any(part in path.lower() for part in ('/edgedl/', '/ota/', '/service/update2')))
-        log('request', host=host, path=path, method=flow.request.method,
+        log('request', host=host, path=path, method=flow.request.method, client=client,
             content_type=flow.request.headers.get('content-type', ''), blocked=blocked)
         if blocked:
             flow.response = http.Response.make(503, b'Blocked by owned Nest lab: firmware or out-of-scope host\n', {'content-type': 'text/plain'})

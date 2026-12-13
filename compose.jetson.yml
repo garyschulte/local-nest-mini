@@ -106,6 +106,13 @@ services:
       ASSISTANT_ENABLED: "1"
       OUTPUT_MODE: native
       ALLOW_GOOGLE_UPSTREAM: "0"
+      # Pinned control-plane hosts a Nest needs at boot. Set these in .env;
+      # see "Pinned control-plane hosts" in docs/jetson.md.
+      #   BLACKHOLE_HOSTS=...   refuse at TCP instead of a forged certificate
+      #   PASSTHROUGH_ALWAYS=1  tunnel PASSTHROUGH_HOSTS to Google, undecrypted
+      BLACKHOLE_HOSTS: ${BLACKHOLE_HOSTS:-}
+      PASSTHROUGH_HOSTS: ${PASSTHROUGH_HOSTS:-play.googleapis.com}
+      PASSTHROUGH_ALWAYS: ${PASSTHROUGH_ALWAYS:-0}
       # iptables REDIRECT delivers to the LAN address, so listen beyond loopback.
       PROXY_LISTEN_HOST: 0.0.0.0
       NATIVE_TEMPLATE: /data/native-template.bin
