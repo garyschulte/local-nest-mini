@@ -611,6 +611,52 @@ Assistant connection reaches `nest-s3` through the proxy's raw TCP tunnel, so
 the speaker's address is lost on the way. Announcing on the speaker that set a
 timer needs that identity carried through, which is not done yet.
 
+### Timers and reminders
+
+Handled locally by `app/timers.py`, so they are instant and do not depend on the
+model understanding them. Cast playback must be set up (see above).
+
+| Say | Does |
+| --- | --- |
+| "set a timer for 30 minutes and call it stretches and folds number 2" | named timer |
+| "set a 10 minute timer called pasta" / "timer for 90 seconds" | timer, optionally named |
+| "set a timer" | asks "For how long?" and takes the next duration you say |
+| "remind me to take my pills in 20 minutes" / "remind me in an hour to call mom" | reminder |
+| "how much time is left" / "what's left on the pasta timer" / "what timers do I have" | remaining time |
+| "cancel the pasta timer" / "cancel the 10 minute timer" / "cancel all timers" | cancel |
+| "stop" / "silence the alarm" / "stop the timer" / "turn it off" | silence a ringing alarm |
+
+Durations can be digits or words, and combinations: "an hour and a half",
+"twenty five minutes", "1 hour 15 minutes", "half an hour". Anything that does
+not parse as a duration falls through to the model.
+
+When a timer expires, three beeps and a spoken line ("Your stretches and folds
+number 2 timer is done.") are looped into one clip and cast to every speaker in
+`CAST_HOSTS` for up to two minutes, or until silenced. Reminders ring for
+thirty seconds. "Stop" with nothing ringing just answers "Okay"; "stop the
+timer" with exactly one running cancels it.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `TIMER_ALARM_SECONDS` | 120 | how long a timer rings |
+| `REMINDER_ALARM_SECONDS` | 30 | how long a reminder rings |
+| `TIMER_SPEAKERS` | `all` | `all` (every `CAST_HOSTS` speaker), `default`, or a comma list |
+| `TIMER_GRACE_SECONDS` | 300 | after a restart, still ring timers this overdue |
+
+Timers are saved in `data/timers.json`, so recreating the container does not
+lose them. Inspect or silence from a shell:
+
+```sh
+curl -s localhost:8099/timers | jq
+curl -s localhost:8099/timers/stop -X POST -d '{}'
+```
+
+Every speaker rings because the speaker that set a timer is not known — see
+the limitation under Cast above. Two things are untested on real hardware:
+whether the speaker handles "Hey Google, stop" itself for Cast media (if it
+pauses playback locally, the alarm treats a pause as silenced), and how
+reliably the speaker hears a command over its own alarm.
+
 ### Voice commands (skills)
 
 `app/skills.py` answers whole utterances locally, before the model is asked.

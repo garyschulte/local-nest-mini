@@ -91,7 +91,8 @@ class _Player:
         except Exception:
             pass
 
-    def play(self, url: str, task_id: str | None = None, *, wait=False, duration=None, live=False):
+    def play(self, url: str, task_id: str | None = None, *, wait=False, duration=None, live=False,
+             stop_on_pause=False):
         if not ENABLED:
             return {"played": False, "reason": "player disabled"}
         with self._lock:
@@ -107,13 +108,13 @@ class _Player:
                 result = self._play_locked(url, task_id, live=live)
             if wait and result.get("played"):
                 try:
-                    self._wait_finished(url, task_id, duration)
+                    self._wait_finished(url, task_id, duration, stop_on_pause=stop_on_pause)
                 except TaskCancelled:
                     self._stop_media(self._cast.media_controller)
                     raise
             return result
 
-    def _wait_finished(self, url, task_id, duration):
+    def _wait_finished(self, url, task_id, duration, *, stop_on_pause=False):
         media = self._cast.media_controller
         deadline = time.monotonic() + max(TIMEOUT, (duration or 0) + TIMEOUT)
         while time.monotonic() < deadline:
@@ -121,6 +122,11 @@ class _Player:
             media.update_status()
             if media.status.content_id and media.status.content_id != url:
                 raise RuntimeError("Cast playback was replaced")
+            # Someone paused it on the device (for example "Hey Google, stop"
+            # handled by the speaker itself). For an alarm that means stop.
+            if stop_on_pause and media.status.player_state == "PAUSED":
+                self._stop_media(media)
+                return
             if media.status.player_state == "IDLE":
                 reason = media.status.idle_reason
                 if reason in {None, "FINISHED"}:

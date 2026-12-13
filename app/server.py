@@ -25,7 +25,7 @@ from .live_turn import LiveTurns
 from .omnivoice_tts import MODEL as OMNIVOICE_MODEL_NAME
 from .player import PLAYER, player_for
 from .processor import history_state, reset_history, respond, streaming_enabled
-from . import skills
+from . import skills, timers
 from .reply_stream import ReplyStreams
 from .omnivoice_stream import NativeStreamError, stream_lines
 from .tasks import TASKS, TaskCancelled
@@ -718,6 +718,16 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200 if all(checks.values()) else 503,
                        {"ok": all(checks.values()), "checks": checks})
             return
+        if path == "/timers":
+            now = timers.TIMERS.clock()
+            self._json(200, {
+                "timers": [{"name": timer.name, "kind": timer.kind, "seconds": timer.seconds,
+                            "remaining": round(max(0.0, timer.deadline - now), 1)}
+                           for timer in timers.TIMERS.active()],
+                "ringing": [timer.label() for timer in timers.TIMERS.ringing()],
+                "speakers": [speaker or "default" for speaker in timers.TIMERS.speakers()],
+            })
+            return
         if path == "/memory":
             self._json(200, {**history_state(), "skills": skills.names()})
             return
@@ -847,6 +857,9 @@ class Handler(BaseHTTPRequestHandler):
                 TASKS.finish(task_id, stage, input=text, response=response)
                 self._json(200, {"input": text, "response": response, "task_id": task_id})
                 return
+            if path == "/timers/stop":
+                self._json(200, {"silenced": timers.TIMERS.silence()})
+                return
             if path == "/announce":
                 stage = "output"
                 result = announce(str(data.get("text", "")), str(data.get("lang", "en")),
@@ -953,6 +966,9 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     TASKS.enable_history(DATA_DIR / "pipeline-history.sqlite3")
     skills.set_announcer(announce)
+    timers.start(DATA_DIR / "timers.json",
+                 synthesize=lambda text, task_id: synthesize(text, "en", task_id),
+                 url_for=lambda path: tts_urls(path)["audio_url"])
     skills.load_modules()
     print(f"voice commands: {', '.join(skills.names())}", flush=True)
     if TTS_BACKEND == "silero_pocket":
