@@ -1,7 +1,8 @@
+import json
 import os
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 with tempfile.TemporaryDirectory() as import_dir:
     with patch.dict(os.environ, {"DATA_DIR": import_dir}):
@@ -83,6 +84,9 @@ class ForgetSkillTest(unittest.TestCase):
         summary = patch.object(processor, "_summary", "old notes")
         summary.start()
         self.addCleanup(summary.stop)
+        idle = patch.object(processor, "HISTORY_IDLE_SECONDS", 0)  # no idle reset mid-test
+        idle.start()
+        self.addCleanup(idle.stop)
 
     def test_forget_clears_history_without_calling_the_model(self):
         processor._history.extend([{"role": "user", "content": "hi"},
@@ -90,12 +94,63 @@ class ForgetSkillTest(unittest.TestCase):
         with patch.object(processor, "_request_response",
                           side_effect=AssertionError("model was called")):
             for phrase in ("forget this conversation", "start over",
-                           "clear your memory", "new conversation"):
+                           "clear your memory", "new conversation",
+                           "Compact.", "compact the context", "compact our conversation"):
                 processor._history.append({"role": "user", "content": "x"})
                 reply = processor.respond(phrase)
                 self.assertIn("forgotten", reply.lower())
                 self.assertEqual(list(processor._history), [])
                 self.assertEqual(processor._summary, "")
+
+    def test_context_size_is_answered_locally(self):
+        processor._history.extend([{"role": "user", "content": "x" * 400},
+                                   {"role": "assistant", "content": "y" * 800}] * 3)
+        with patch.object(processor, "_request_response",
+                          side_effect=AssertionError("model was called")), \
+                patch.object(processor, "_context_window", return_value=8192), \
+                patch.object(processor, "_chars_per_token", 4.0):
+            for phrase in ("How big is the context?", "What's the context length?",
+                           "How much context is left?", "context size",
+                           "How many messages are in the context?"):
+                with self.subTest(phrase=phrase):
+                    reply = processor.respond(phrase)
+                    self.assertIn("three exchanges, plus a summary of earlier ones", reply)
+                    self.assertIn("percent of the eight thousand token window", reply)
+                    self.assertIn("compacts after twenty two more exchanges", reply)
+            self.assertEqual(len(processor._history), 6)  # asking does not add to it
+
+    def test_context_size_without_a_known_window(self):
+        with patch.object(processor, "_context_window", return_value=None), \
+                patch.object(processor, "_summary", ""):
+            self.assertEqual(processor.respond("how big is the context"),
+                             "The context is empty. We're starting fresh.")
+            processor._history.extend([{"role": "user", "content": "hi"},
+                                       {"role": "assistant", "content": "hello"}])
+            reply = processor.respond("how big is the context")
+        self.assertIn("one exchange,", reply)
+        self.assertNotIn("window", reply)
+
+    def test_reported_usage_calibrates_the_token_estimate(self):
+        with patch.object(processor, "_chars_per_token", None):
+            processor._measure({"usage": {"prompt_tokens": 500}}, 1500)
+            self.assertEqual(processor._chars_per_token, 3.0)
+            processor._measure({}, 1500)  # no usage: keep the last calibration
+            self.assertEqual(processor._chars_per_token, 3.0)
+
+    def test_context_window_from_ollama(self):
+        reply = Mock()
+        reply.__enter__ = Mock(return_value=reply)
+        reply.__exit__ = Mock(return_value=False)
+        reply.read.return_value = json.dumps({"models": [
+            {"name": "other:1b", "context_length": 2048},
+            {"name": "gemma4:e4b", "context_length": 8192}]}).encode()
+        env = {"LLM_BASE_URL": "http://127.0.0.1:11434/v1", "LLM_MODEL": "gemma4:e4b"}
+        with patch.dict(os.environ, env), patch.object(processor, "urlopen", return_value=reply) as get:
+            os.environ.pop("LLM_CONTEXT_WINDOW", None)
+            self.assertEqual(processor._context_window(), 8192)
+        get.assert_called_once_with("http://127.0.0.1:11434/api/ps", timeout=1)
+        with patch.dict(os.environ, {**env, "LLM_CONTEXT_WINDOW": "32768"}):
+            self.assertEqual(processor._context_window(), 32768)
 
     def test_ordinary_questions_still_reach_the_model(self):
         with patch.object(processor, "_request_response", return_value="Paris.") as model:

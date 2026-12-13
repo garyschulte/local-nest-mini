@@ -803,12 +803,31 @@ Dropping back to `HISTORY_KEEP` pays that cost once every few turns instead.
 The idle reset matters just as much for a voice assistant, where questions
 hours apart are not one conversation.
 
-Inspect or clear it:
+Inspect or clear it by voice:
+
+| Say | Does |
+| --- | --- |
+| "forget / clear / reset / wipe / compact (this, our, the, your) conversation, chat, memory, context or history", "compact", "start over", "start again", "new conversation" | forgets everything, including the summary |
+| "how big is the context", "what's the context length", "how much context is left", "how many messages are in the context", "context size" | tells you the exchanges held, whether there is a summary, the tokens used, the share of the model's window, and how many exchanges remain before the next compaction |
+
+"Compact" is a synonym for clearing: it wipes the context rather than
+summarising it early.
+
+Or over HTTP:
 
 ```sh
-curl -s localhost:8099/memory | jq            # message count, current summary, settings
+curl -s localhost:8099/memory | jq            # messages, summary, settings, tokens, context_window
 curl -s localhost:8099/reset -X POST -d '{}'  # forget everything
 ```
+
+The token count is the next request's prompt: system prompt, summary and
+history. It starts as an estimate of four characters per token. Once the model
+reports usage for a request, it is calibrated from that, and the reply then
+says "about" instead of "roughly". The window is the loaded model's
+`context_length` from Ollama's `/api/ps`, or `LLM_CONTEXT_WINDOW` if set. Watch
+it: when the history outgrows the window, Ollama silently drops the oldest
+messages. If that happens, lower `HISTORY_LIMIT` or
+raise `OLLAMA_CONTEXT_LENGTH`.
 
 Each compaction logs `history_compacted` with how many messages were dropped
 and whether a summary was produced; failures log `history_compact_failed`.

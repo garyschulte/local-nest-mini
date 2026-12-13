@@ -72,6 +72,10 @@ _compacting = False
 # in flight is discarded instead of being applied to a fresh conversation.
 _generation = 0
 _conversation_lock = threading.RLock()
+# Characters per token, measured from the last request the model reported
+# usage for; turns a character count into a token estimate for any history.
+_chars_per_token = None
+CHARS_PER_TOKEN_GUESS = 4.0
 
 
 def _forget() -> int:
@@ -103,22 +107,107 @@ def reset_history() -> int:
 
 
 @skills.skill("forget",
-              r"(forget|clear|reset|wipe)( this| our| the| your)?"
+              r"(forget|clear|reset|wipe|compact)( this| our| the| your)?"
               r"( conversation| chat| memory| context| history)"
-              r"|start (over|again)|new conversation",
+              r"|compact( it)?|start (over|again)|new conversation",
               record=False)
 def _forget_skill(match, text):
     _forget()
     return "Okay, I have forgotten our conversation."
 
 
+def _prompt_chars(messages) -> int:
+    return sum(len(message["content"]) for message in messages
+               if isinstance(message.get("content"), str))
+
+
+def _context_window():
+    """Tokens the loaded model accepts: LLM_CONTEXT_WINDOW, else Ollama's /api/ps."""
+    configured = os.environ.get("LLM_CONTEXT_WINDOW", "").strip()
+    if configured.isdigit():
+        return int(configured)
+    base_url = os.environ.get("LLM_BASE_URL", "").strip().rstrip("/")
+    model = os.environ.get("LLM_MODEL", "").strip()
+    if not base_url or not model:
+        return None
+    root = base_url[:-3] if base_url.endswith("/v1") else base_url
+    try:
+        with urlopen(f"{root}/api/ps", timeout=1) as response:
+            loaded = json.load(response).get("models") or []
+    except (OSError, ValueError):
+        return None
+    for entry in loaded:
+        if model in (entry.get("name"), entry.get("model")) and entry.get("context_length"):
+            return int(entry["context_length"])
+    return None
+
+
+def context_size() -> dict:
+    """What the model would be sent with the next question, and how full it is."""
+    with _conversation_lock:
+        messages = list(_history)
+        summary = _summary
+    chars = len(SYSTEM_PROMPT) + len(summary) + _prompt_chars(messages)
+    tokens = round(chars / (_chars_per_token or CHARS_PER_TOKEN_GUESS))
+    return {"messages": len(messages), "exchanges": len(messages) // 2,
+            "summary": bool(summary), "tokens": tokens,
+            "tokens_measured": _chars_per_token is not None,
+            "window": _context_window(), "limit": HISTORY_LIMIT}
+
+
+def _words(number: int) -> str:
+    from .timers import _words as words  # Late: keeps "forget" the first skill.
+    return words(number)
+
+
+def _say_count(number: int) -> str:
+    thousands, rest = divmod(int(number), 1000)
+    if not thousands:
+        return _words(rest)
+    return f"{_words(thousands)} thousand" + (f" {_words(rest)}" if rest else "")
+
+
+@skills.skill("context_size",
+              r"how (long|big|large|full) is (the|your|our) (current )?"
+              r"(context( window)?|memory|conversation|history)"
+              r"|what('s| is) (the|your|our) (current )?(context( window)?|memory|conversation|history)"
+              r"( length| size| usage| at)?"
+              r"|how much (context|memory)( is left| do you have( left)?| are you using| have you used| is used)?"
+              r"|how many (messages|tokens|exchanges)( are)? (in|do you have in) (the|your|our) "
+              r"(context|memory|conversation|history)"
+              r"|context (length|size|usage)",
+              record=False)
+def _context_skill(match, text):
+    size = context_size()
+    if not size["messages"] and not size["summary"]:
+        return "The context is empty. We're starting fresh."
+    exchanges = size["exchanges"]
+    parts = [f"{_say_count(exchanges)} exchange{'' if exchanges == 1 else 's'}" if exchanges
+             else "no exchanges since the last summary"]
+    if size["summary"]:
+        parts.append("plus a summary of earlier ones")
+    tokens = max(100, round(size["tokens"], -2))
+    amount = f"{'about' if size['tokens_measured'] else 'roughly'} {_say_count(tokens)} tokens"
+    if size["window"]:
+        percent = max(1, round(100 * size["tokens"] / size["window"]))
+        window = round(size["window"], -3) if size["window"] >= 1000 else size["window"]
+        amount += f", {_words(min(percent, 100))} percent of the {_say_count(window)} token window"
+    left = max(0, (size["limit"] - size["messages"]) // 2)
+    return (f"The context holds {', '.join(parts)}, {amount}. "
+            f"It compacts after {_words(left)} more exchange{'' if left == 1 else 's'}.")
+
+
 def history_state() -> dict:
     """Current conversation memory, for the /memory endpoint."""
     with _conversation_lock:
-        return {"messages": len(_history), "summary": _summary,
-                "summarising": _compacting, "limit": HISTORY_LIMIT,
-                "keep": HISTORY_KEEP, "summary_enabled": HISTORY_SUMMARY,
-                "idle_seconds": HISTORY_IDLE_SECONDS}
+        state = {"messages": len(_history), "summary": _summary,
+                 "summarising": _compacting, "limit": HISTORY_LIMIT,
+                 "keep": HISTORY_KEEP, "summary_enabled": HISTORY_SUMMARY,
+                 "idle_seconds": HISTORY_IDLE_SECONDS}
+    size = context_size()
+    state.update(tokens=size["tokens"], tokens_measured=size["tokens_measured"],
+                 context_window=size["window"])
+    return state
 
 
 def _expire_history(now: float) -> None:
@@ -270,6 +359,15 @@ def respond(text: str, *, on_sentence=None, check=None, task_id=None, speaker=No
         return reply
 
 
+def _measure(message, chars) -> None:
+    """Calibrate characters per token from the usage the model reported."""
+    global _chars_per_token
+    usage = message.get("usage") or {}
+    tokens = usage.get("prompt_tokens", usage.get("input_tokens"))
+    if isinstance(tokens, (int, float)) and tokens > 0 and chars > 0:
+        _chars_per_token = chars / tokens
+
+
 def _request_response(messages: list[dict[str, str]], *, on_sentence=None, check=None, task_id=None) -> str:
     base_url = os.environ.get("LLM_BASE_URL", "").strip().rstrip("/")
     model = os.environ.get("LLM_MODEL", "").strip()
@@ -301,8 +399,11 @@ def _request_response(messages: list[dict[str, str]], *, on_sentence=None, check
             payload["reasoning_effort"] = reasoning
     if on_sentence is not None or streaming_enabled():
         payload["stream"] = True
-        if task_id and not responses and (url.hostname.endswith(".openai.azure.com")
-                                         or url.hostname in {"api.openai.com", "openrouter.ai"}):
+        # Local servers (Ollama, llama.cpp, vLLM) report prompt tokens with this,
+        # which calibrates the context-size estimate.
+        if not responses and (url.hostname.endswith(".openai.azure.com")
+                              or url.hostname in {"api.openai.com", "openrouter.ai",
+                                                  "localhost", "127.0.0.1", "::1"}):
             payload["stream_options"] = {"include_usage": True}
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     api_key = os.environ.get("LLM_API_KEY", "").strip()
@@ -332,6 +433,8 @@ def _request_response(messages: list[dict[str, str]], *, on_sentence=None, check
                              on_delta=delta if sentences or task_id else None, check=check)
         if task_id:
             usage.append(text_usage(message, model, url.hostname))
+        if used == 0:
+            _measure(message, len(instructions) + _prompt_chars(messages))
         calls = message.get("tool_calls")
         if not calls:
             reply = message.get("content")
