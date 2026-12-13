@@ -132,6 +132,21 @@ class OfflineRoutingTest(unittest.TestCase):
             self.assertEqual(self.hello("assistant-s3-pa.googleapis.com").context.server.address,
                              ("127.0.0.1", 18444))
 
+    def test_upstream_allowlist_never_widens_the_firmware_block(self):
+        # A careless entry must not become a route to firmware.
+        allow = (("dl.google.com", "/"), ("tools.google.com", "/"))
+        with patch.object(nest_relay, "UPSTREAM_ALLOW", allow):
+            # Blocked host stays refused even though it is allowlisted.
+            flow = self.request("dl.google.com", "/anything")
+            self.assertEqual(flow.response.status_code, 503)
+            # So does a firmware-shaped path on an otherwise allowed host.
+            for path in ("/edgedl/x", "/a/update.bin", "/service/update2/x"):
+                with self.subTest(path=path):
+                    self.assertEqual(self.request("tools.google.com", path).response.status_code, 503)
+            # An ordinary path on that host is still forwarded.
+            flow = self.request("tools.google.com", "/service/check")
+            self.assertIsNone(flow.response)
+
     def test_upstream_allowlist_parsing(self):
         with patch.dict(os.environ, {"UPSTREAM_ALLOW":
                                      " clients3.google.com/cast/orchestration/googleoauthtoken , Example.com "}):

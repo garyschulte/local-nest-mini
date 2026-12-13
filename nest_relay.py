@@ -107,6 +107,15 @@ def log(kind, **fields):
     print(line, flush=True)
 
 
+def firmware_blocked(host, path):
+    # Out-of-scope hosts and anything that smells like a firmware payload.
+    # Applied to UPSTREAM_ALLOW too, so an allowlist entry can never widen it.
+    path = path.lower()
+    return (not allowed(host) or host in BLOCK_HOSTS
+            or path.endswith(('.zip', '.bin', '.img', '.crx'))
+            or any(part in path for part in ('/edgedl/', '/ota/', '/service/update2')))
+
+
 def peer_ip(conn):
     peer = getattr(conn, 'peername', None)
     return peer[0] if isinstance(peer, (tuple, list)) and peer else ''
@@ -250,7 +259,8 @@ class NestRelay:
         host = flow.request.host.lower().rstrip('.')
         path = flow.request.path.split('?', 1)[0]
         client = peer_ip(flow.client_conn)
-        if not ALLOW_GOOGLE_UPSTREAM and upstream_allowed(host, path):
+        if (not ALLOW_GOOGLE_UPSTREAM and upstream_allowed(host, path)
+                and not firmware_blocked(host, path)):
             # Connection opens lazily to the address tls_clienthello chose.
             flow.server_conn.address = (host, 443 if flow.client_conn.tls else 80)
             flow.server_conn.sni = host
@@ -289,9 +299,7 @@ class NestRelay:
                     {'content-type': 'text/plain', 'alt-svc': 'clear'})
                 log('upstream_blocked', host=host, path=path, client=client)
             return
-        blocked = (not allowed(host) or host in BLOCK_HOSTS or
-                   path.lower().endswith(('.zip', '.bin', '.img', '.crx')) or
-                   any(part in path.lower() for part in ('/edgedl/', '/ota/', '/service/update2')))
+        blocked = firmware_blocked(host, path)
         log('request', host=host, path=path, method=flow.request.method, client=client,
             content_type=flow.request.headers.get('content-type', ''), blocked=blocked)
         if blocked:
