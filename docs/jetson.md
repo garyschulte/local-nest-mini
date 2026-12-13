@@ -90,7 +90,10 @@ sudo iptables -t nat -A PREROUTING -s 192.168.8.174 -p tcp --dport 80  -j REDIRE
 ```
 
 These rules do not survive a reboot. Persist them with `iptables-persistent`
-or a systemd unit.
+or a systemd unit. REDIRECT delivers to the Jetson's LAN address, so the proxy
+listens on `0.0.0.0` (`PROXY_LISTEN_HOST` in the compose file). Ports 18445 and
+18081 are therefore reachable from the LAN too; they only answer locally or
+refuse, but firewall them to the Nest if other devices are untrusted.
 
 ## Run
 
@@ -100,8 +103,9 @@ docker compose -f compose.jetson.yml logs -f
 ```
 
 `nest-s3` needs `data/native-template.bin`, a captured native reply from your
-own Nest. It fails its health check without one, and `nest-proxy` then won't
-start. Monitor: `http://<jetson>:53412`. It has no authentication and is
+own Nest (see [Capture the reply template](#capture-the-reply-template)). Without
+it `nest-assistant` reports unhealthy (`/health` → `native_template: false`) and
+`nest-s3`/`nest-proxy` don't start. Monitor: `http://<jetson>:53412`. It has no authentication and is
 exposed on the LAN; set `MONITOR_HOST: 127.0.0.1` in the compose file to keep
 it local.
 
@@ -116,3 +120,48 @@ time curl -s --data-binary @data/jfk.wav 'localhost:8099/transcribe?lang=en'
 `tegrastats` on the host shows GPU (GR3D) load during a request. If
 `nest-stt` is down, `nest-assistant` logs `whisper_server_failed` and uses the
 CPU `whisper-cli`.
+
+## Capture the reply template
+
+The Nest only plays replies that look exactly like Google's: an HTTP/2 gRPC
+stream of protobuf frames carrying conversation state and arbitration data
+besides the audio. `app/native.py` builds each local reply from one real
+captured Google reply, `data/native-template.bin`, replacing only the audio.
+It comes from your own device and account, so it is not in the repo.
+
+Capture mode lets exactly two things reach Google:
+
+- the Assistant stream itself, relayed by `nest-s3-capture` (`app.s3_relay`),
+  which saves Google's reply to `data/streams/<flow>-resp.bin`;
+- the Nest's OAuth token refresh,
+  `clients3.google.com/cast/orchestration/googleoauthtoken`
+  (`UPSTREAM_ALLOW`), because a Nest kept offline has an expired token.
+
+Everything else, including `play.googleapis.com` and firmware update hosts,
+stays blocked as in offline mode. The Nest keeps its WAN block; the Jetson makes
+the Google connections. During capture the Nest still speaks the local answer:
+the relay swaps Google's audio for the assistant's.
+
+```sh
+docker compose -f compose.jetson.yml stop nest-s3 nest-proxy
+docker compose -f compose.jetson.yml --profile capture up -d \
+  nest-stt nest-assistant nest-s3-capture nest-proxy-capture
+docker compose -f compose.jetson.yml logs -f nest-s3-capture nest-proxy-capture
+```
+
+Ask the Nest a question that gets a spoken answer ("Hey Google, what is the
+capital of France?"). `nest-s3-capture` logs `s3_request` and `s3_response`.
+Then install the template and return to offline mode:
+
+```sh
+docker compose -f compose.jetson.yml exec nest-assistant python -m app.capture_template --list
+docker compose -f compose.jetson.yml exec nest-assistant python -m app.capture_template
+docker compose -f compose.jetson.yml --profile capture stop nest-s3-capture nest-proxy-capture
+docker compose -f compose.jetson.yml up -d
+```
+
+`app.capture_template` picks the newest saved reply that contains speech and
+that `build_response` accepts, and copies it to `data/native-template.bin`
+(mode 0600). Setup and control streams have no audio and are skipped. If
+`nest-proxy-capture` logs `upstream_blocked` for a host the Nest needs to get
+an answer, add exactly that host/path to `UPSTREAM_ALLOW` and retry.

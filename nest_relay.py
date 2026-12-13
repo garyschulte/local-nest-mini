@@ -40,6 +40,13 @@ ALLOW_GOOGLE_UPSTREAM = os.environ.get('ALLOW_GOOGLE_UPSTREAM', '0') == '1'
 S3_SERVER_PORT = int(os.environ.get('S3_SERVER_PORT', '18444'))
 OFFLINE_BOOTSTRAP_ENABLED = os.environ.get('OFFLINE_BOOTSTRAP_ENABLED', '1') == '1'
 NATIVE_TEMPLATE = Path(os.environ.get('NATIVE_TEMPLATE', str(DATA_DIR / 'native-template.bin')))
+# Narrow exceptions to offline mode: comma-separated "host" or "host/path-prefix"
+# entries forwarded to Google while every other request stays local or blocked.
+# Template capture uses it for the Nest's OAuth token refresh only.
+UPSTREAM_ALLOW = tuple(
+    (entry.split('/', 1)[0].lower(), '/' + entry.split('/', 1)[1] if '/' in entry else '/')
+    for entry in (part.strip() for part in os.environ.get('UPSTREAM_ALLOW', '').split(','))
+    if entry)
 CAST_ASSETS = {
     '/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js': 'cast_receiver_framework.js',
     '/external_hosted/cast_3p/js_libs/prod/castlite_js_lib.js': 'castlite_js_lib.js',
@@ -89,6 +96,12 @@ def log(kind, **fields):
 
 def allowed(host):
     return any(host == root or host.endswith('.' + root) for root in ROOTS)
+
+
+def upstream_allowed(host, path=None):
+    # Exact host match; with a path, it must start with the entry's prefix.
+    return any(host == allow_host and (path is None or path.startswith(prefix))
+               for allow_host, prefix in UPSTREAM_ALLOW)
 
 
 def _assistant(path, body, content_type, task_id=None):
@@ -154,7 +167,8 @@ class NestRelay:
             return
         # Reverse-proxy connections are established lazily, after this event.
         # No DNS change is made for the PC itself, so this resolves upstream.
-        upstream_host = host if allowed(host) and ALLOW_GOOGLE_UPSTREAM else 'blocked.invalid'
+        upstream_host = (host if (allowed(host) and ALLOW_GOOGLE_UPSTREAM) or upstream_allowed(host)
+                         else 'blocked.invalid')
         data.context.server.address = (upstream_host, 443)
         data.context.server.sni = upstream_host
         if host in PASSTHROUGH_HOSTS and ALLOW_GOOGLE_UPSTREAM:
@@ -206,6 +220,12 @@ class NestRelay:
             flow.request.host = flow.client_conn.sni
         host = flow.request.host.lower().rstrip('.')
         path = flow.request.path.split('?', 1)[0]
+        if not ALLOW_GOOGLE_UPSTREAM and upstream_allowed(host, path):
+            # Connection opens lazily to the address tls_clienthello chose.
+            flow.server_conn.address = (host, 443 if flow.client_conn.tls else 80)
+            flow.server_conn.sni = host
+            log('upstream_allowed', host=host, path=path, method=flow.request.method)
+            return
         if not ALLOW_GOOGLE_UPSTREAM:
             asset = local_asset(host, path, DATA_DIR)
             if asset:

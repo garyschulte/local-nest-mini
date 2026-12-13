@@ -106,10 +106,66 @@ services:
       ASSISTANT_ENABLED: "1"
       OUTPUT_MODE: native
       ALLOW_GOOGLE_UPSTREAM: "0"
+      # iptables REDIRECT delivers to the LAN address, so listen beyond loopback.
+      PROXY_LISTEN_HOST: 0.0.0.0
       NATIVE_TEMPLATE: /data/native-template.bin
     mem_limit: 512m
     depends_on:
       nest-s3:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; [socket.create_connection(('127.0.0.1', p), 2).close() for p in (18081, 18445)]"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  # --- Template capture (profile "capture"); see docs/jetson.md -------------
+  # Forwards the Nest's Assistant (S3) stream to Google once so its reply can be
+  # saved as data/native-template.bin. Only S3 and the Nest's OAuth token refresh
+  # reach Google; everything else (play.googleapis.com, update servers, ...)
+  # stays blocked exactly as in offline mode. The Nest still speaks the local
+  # answer: s3_relay swaps Google's audio for the assistant's.
+  # Stop nest-s3/nest-proxy first; these use the same ports.
+  nest-s3-capture:
+    <<: *runtime
+    profiles: ["capture"]
+    restart: "no"
+    command: ["python", "-m", "app.s3_relay"]
+    environment:
+      DATA_DIR: /data
+      PROXY_CONFIG: /app/proxy-config
+      ASSISTANT_URL: http://127.0.0.1:8099
+      ALLOW_GOOGLE_UPSTREAM: "1"
+    mem_limit: 512m
+    depends_on:
+      nest-assistant:
+        condition: service_started
+    healthcheck:
+      # Plain TCP connect: a TLS health check would open a Google connection.
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 18444), 2).close()"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  nest-proxy-capture:
+    <<: *runtime
+    profiles: ["capture"]
+    restart: "no"
+    command: ["/app/start-proxy.sh"]
+    environment:
+      DATA_DIR: /data
+      PROXY_CONFIG: /app/proxy-config
+      ASSISTANT_URL: http://127.0.0.1:8099
+      ASSISTANT_ENABLED: "1"
+      OUTPUT_MODE: native
+      ALLOW_GOOGLE_UPSTREAM: "0"
+      # iptables REDIRECT delivers to the LAN address, so listen beyond loopback.
+      PROXY_LISTEN_HOST: 0.0.0.0
+      UPSTREAM_ALLOW: clients3.google.com/cast/orchestration/googleoauthtoken
+      OFFLINE_BOOTSTRAP_ENABLED: "0"
+    mem_limit: 512m
+    depends_on:
+      nest-s3-capture:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import socket; [socket.create_connection(('127.0.0.1', p), 2).close() for p in (18081, 18445)]"]

@@ -105,6 +105,44 @@ class OfflineRoutingTest(unittest.TestCase):
             flow = self.request('clients3.google.com', '/cast/orchestration/googleoauthtoken')
             self.assertEqual(flow.response.status_code, 503)
 
+    def test_upstream_allowlist_forwards_only_the_listed_path(self):
+        token = "/cast/orchestration/googleoauthtoken"
+        allow = (("clients3.google.com", token),)
+        with patch.object(nest_relay, "UPSTREAM_ALLOW", allow), \
+                patch.object(nest_relay, "OFFLINE_BOOTSTRAP_ENABLED", True):
+            # Listed host resolves upstream; others stay blocked.
+            self.assertEqual(self.hello("clients3.google.com").context.server.address,
+                             ("clients3.google.com", 443))
+            self.assertEqual(self.hello("play.googleapis.com").context.server.address,
+                             ("blocked.invalid", 443))
+            self.assertEqual(self.hello("dl.google.com").context.server.address,
+                             ("blocked.invalid", 443))
+            # Listed path is forwarded (no local response), ahead of local bootstrap.
+            flow = self.request("clients3.google.com", token)
+            self.assertIsNone(flow.response)
+            self.assertEqual(flow.server_conn.address, ("clients3.google.com", 443))
+            # Other paths on the same host and other hosts are still refused locally.
+            flow = self.request("clients3.google.com", "/cast/cloudcast/device/register")
+            self.assertEqual(flow.response.status_code, 503)
+            self.assertEqual(self.request("clients4.google.com", token).response.status_code, 503)
+        # The S3 endpoint still routes to the local listener, never Google directly.
+        with patch.object(nest_relay, "UPSTREAM_ALLOW", allow):
+            self.assertEqual(self.hello("assistant-s3-pa.googleapis.com").context.server.address,
+                             ("127.0.0.1", 18444))
+
+    def test_upstream_allowlist_parsing(self):
+        with patch.dict(os.environ, {"UPSTREAM_ALLOW":
+                                     " clients3.google.com/cast/orchestration/googleoauthtoken , Example.com "}):
+            import importlib
+            module = importlib.reload(nest_relay)
+            try:
+                self.assertEqual(module.UPSTREAM_ALLOW, (
+                    ("clients3.google.com", "/cast/orchestration/googleoauthtoken"),
+                    ("example.com", "/")))
+            finally:
+                with patch.dict(os.environ, {"UPSTREAM_ALLOW": ""}):
+                    importlib.reload(nest_relay)
+
     def test_reverse_proxy_preserves_original_sni_for_local_routing(self):
         flow = tflow.tflow()
         flow.client_conn.tls = True
