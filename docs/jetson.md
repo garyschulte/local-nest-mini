@@ -788,6 +788,43 @@ commands are handled without it and that it cannot act itself, so it does not
 claim to have set a timer. Pass `record=True` to `skills.skill` to add a
 skill's exchange to the history anyway.
 
+### Help
+
+"Help" (or "what can you do") gives a short spoken overview: how to talk to
+the speaker, which voice means what, and the topics there is help on. "Help
+with <topic>" gives the phrases for one topic and what they do.
+
+| Topic | Also understood as |
+| --- | --- |
+| timers and reminders | timer, reminder, alarm |
+| volume | sound, mute |
+| the time and date | time, date, clock |
+| your command history | command history, recent commands, my commands |
+| the conversation memory | memory, conversation, context, history, compact, summary |
+| forgetting everything (not listed in the overview) | forget, reset, clear, wipe, start over, new conversation |
+| asking questions | the assistant, questions, voices |
+
+Also: "help volume", "help me with the volume", "how do I use timers", "tell
+me about the volume commands". Help for anything that is not a topic, such as
+"help me write a poem", goes to the model.
+
+Help treats forgetting as the last resort, because it erases the assistant's
+memory for good. The memory topic leads with compacting, which makes room
+without losing what matters. It then warns that forgetting can't be undone and
+points to "help with forget". That topic explains what is erased (the
+conversation, the summary and the saved copy) and suggests compacting instead.
+The overview does not mention forgetting at all.
+
+The topics are written by hand in `app/help_topics.py`, for listening rather
+than reading. A test checks that every phrase help suggests really is a
+command. A skill module of your own can add a topic:
+
+```python
+from app import help_topics
+help_topics.add("weather", "the weather", "Ask what's the weather, or will it rain tomorrow.",
+                aliases=("forecast", "rain"))
+```
+
 ### Command history
 
 Each command that did something is kept in a separate log instead: timers,
@@ -880,8 +917,8 @@ Inspect or clear it by voice:
 
 | Say | Does |
 | --- | --- |
-| "forget / clear / reset / wipe (this, our, the, your) conversation, chat, memory, context or history", "start over", "start again", "new conversation" | forgets everything, including the summary |
 | "compact", "compact (the) conversation / context / memory / history (now)" | compacts now: folds all but the last four exchanges into the summary, or everything if there are no more than that, and says how many |
+| "forget / clear / reset / wipe (this, our, the, your) conversation, chat, memory, context or history", "start over", "start again", "new conversation" | **the last resort**: erases everything, including the summary and the saved copy; cannot be undone |
 | "how big is the context", "what's the context length", "how much context is left", "how many messages are in the context", "context size" | the size in tokens, what it holds (instructions, summary, exchanges), the share of the model's window, and how many exchanges remain before the next compaction |
 | "what do you remember", "read me the summary", "what's in your memory", "what's your summary" | reads the stored compaction summary word for word, and says how many exchanges came after it |
 | "summarize the conversation / context (so far)", "give me a summary of our conversation" | has the model write a summary of everything now, without storing it; what is remembered does not change |
