@@ -443,6 +443,12 @@ class ProcessorTests(unittest.TestCase):
                                  "LLM_BASE_URL and LLM_MODEL must be configured")
         self.assertEqual(self.api.requests, [])
 
+    def test_error_reply_follows_assistant_lang(self):
+        self.api.status = 404
+        with patch.dict(os.environ, {"ASSISTANT_LANG": "en"}):
+            self.assertEqual(processor.respond("Hello"),
+                             "Sorry, I couldn't generate an answer. The error was: LLM API returned HTTP 404")
+
     def test_invalid_base_url(self):
         with patch.dict(os.environ, {"LLM_BASE_URL": "file:///tmp/llm"}):
             self.assertIn("Диктую ошибку: LLM_BASE_URL must be an HTTP(S) API base URL",

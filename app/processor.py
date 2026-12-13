@@ -93,7 +93,10 @@ def respond(text: str, *, on_sentence=None, check=None, task_id=None) -> str:
         raise
     except Exception as exc:
         error = str(exc).strip() or type(exc).__name__
-        reply = f"Не получилось сгенерировать ответ. Диктую ошибку: {error}"
+        if os.environ.get("ASSISTANT_LANG", "auto").strip().lower() == "en":
+            reply = f"Sorry, I couldn't generate an answer. The error was: {error}"
+        else:
+            reply = f"Не получилось сгенерировать ответ. Диктую ошибку: {error}"
         if on_sentence:
             on_sentence(reply)
         return reply
