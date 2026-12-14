@@ -780,6 +780,41 @@ shows `pandora_signed_in`, `music_play`, `music_track` per song,
 `music_interrupted` when an alarm takes over, and `pandora_failed` with the
 reason when Pandora refuses or can't be reached.
 
+### Your own music (DLNA)
+
+Music files on a DLNA media server on your LAN play the same way, with the
+same pausing, resuming and "what's playing". The Jetson reads the server's
+catalogue, downloads each track and casts it (FLAC and other formats are
+converted to MP3; MP3 and AAC are copied as they are). Point it at the
+server's description document in `.env`, then recreate the assistant:
+
+```sh
+DLNA_URL=http://<server>:8200/rootDesc.xml      # MiniDLNA; e.g. a GL.iNet router's
+```
+
+Files are found by their **tags** (title, artist, album, track number), not
+their folder names, so tag them. The catalogue is read at start-up and every
+`LIBRARY_REFRESH_HOURS` (6), kept in `data/library.json`, and re-read on
+"refresh my music library" (after you add files).
+
+| Say | Does |
+| --- | --- |
+| "play I will survive by Cake" | that song, then more by the artist |
+| "play the album Fashion Nugget" / "play Fashion Nugget" | the album in track order, then stop |
+| "play some Cake" / "play music by Cake" / "play Cake" | the artist's songs, shuffled |
+| "shuffle my music" / "play my library" | everything, shuffled |
+| "refresh my music library" | re-read the server now |
+| "how many songs do I have" | songs, artists and albums |
+
+**Library or Pandora.** Without a suffix, "play …" looks in your library
+first; a bare name is tried as an artist, then an album, then a song. If
+nothing in the library is close, it goes on to your Pandora stations and
+Pandora search. End the request with **"from my library"** (or "from
+library", "from my music") or **"on Pandora"** to use only that one:
+"play Cake on Pandora", "play jazz from my library". Thumbs up/down and the
+station commands are Pandora only. Without a Pandora login, "play some
+music" shuffles the library.
+
 ### Time and date
 
 | Say | Answer |
@@ -887,7 +922,7 @@ with <topic>" gives the phrases for one topic and what they do.
 | volume | sound, mute |
 | the time and date | time, date, clock |
 | your command history | command history, recent commands, my commands |
-| music from Pandora (listed once `PANDORA_USER` is set) | pandora, radio, songs, stations |
+| music (listed once `PANDORA_USER` or `DLNA_URL` is set) | pandora, radio, songs, stations, library, my music |
 | the conversation memory | memory, conversation, context, history, compact, summary |
 | forgetting everything (not listed in the overview) | forget, reset, clear, wipe, start over, new conversation |
 | asking questions | the assistant, questions, voices |

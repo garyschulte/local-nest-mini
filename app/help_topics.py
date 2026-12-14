@@ -83,7 +83,11 @@ add("forget", "forgetting everything",
              "clear", "clearing", "wipe", "start over", "starting over", "new conversation"),
     listed=False)
 
-add("music", "music from Pandora",
+add("music", "music",
+    "Say play and a song, an album, or an artist, like play the album Abbey Road. "
+    "Your own music library comes first, then Pandora. "
+    "Add from my library, or on Pandora, to choose. "
+    "Say shuffle my music for your library. "
     "Say play Pandora for your last station, or play and a station's name, like play jazz radio. "
     "Say play and an artist, a song, or a style, like play Miles Davis, "
     "and I'll start a station for it. "
@@ -95,8 +99,9 @@ add("music", "music from Pandora",
     "Say thumbs up or thumbs down: thumbs down also skips the song. "
     "Ask what stations do I have to hear them. "
     "The music pauses while you talk to me and comes back after my answer.",
-    aliases=("pandora", "radio", "songs", "song", "stations", "playing music", "music commands"),
-    listed=bool(os.environ.get("PANDORA_USER", "").strip()))
+    aliases=("pandora", "radio", "songs", "song", "stations", "playing music", "music commands",
+             "music from pandora", "library", "music library", "my music"),
+    listed=bool(os.environ.get("PANDORA_USER", "").strip() or os.environ.get("DLNA_URL", "").strip()))
 
 
 def _questions():

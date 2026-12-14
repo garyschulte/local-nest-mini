@@ -1,4 +1,5 @@
-"""Pandora radio on the speakers, controlled by voice.
+"""Music on the speakers, controlled by voice: Pandora radio, and your own
+music from a DLNA server on the LAN (app.library).
 
 The assistant is the Pandora client: it signs in with PANDORA_USER and
 PANDORA_PASSWORD, downloads each track and casts it to the speaker that asked,
@@ -19,6 +20,15 @@ through the same Cast player that rings alarms. Voice commands, all local:
     thumbs up / I like this song
     thumbs down / I don't like this song     (also skips it)
     what stations do I have
+
+Your own music (DLNA_URL set; see app.library):
+
+    play I will survive by Cake / play the album Fashion Nugget / play some Cake
+    shuffle my music / play my library
+    refresh my music library / how many songs do I have
+
+Without a suffix, "play ..." tries your library first, then Pandora. End it
+with "from my library" or "on Pandora" to ask for just one of them.
 
 Sharing the speaker: the wake word pauses the music so the question can be
 heard, and it resumes once the reply has been spoken. An alarm or announcement
@@ -46,6 +56,7 @@ import urllib.request
 import uuid
 
 from . import player, skills
+from .library import LIBRARY
 
 USER = os.environ.get("PANDORA_USER", "").strip()
 PASSWORD = os.environ.get("PANDORA_PASSWORD", "")
@@ -290,6 +301,11 @@ def _similar(a, b):
                difflib.SequenceMatcher(None, squash(a), squash(b)).ratio())
 
 
+# "the band archspire", "the song bohemian rhapsody": the name is what to find.
+_FILLER = (r"^(?:the |a |an )?(?:band|group|artist|singer|rapper|musician|composer"
+           r"|song|track|tune|genre|style|music of|songs of) ")
+
+
 def describe_music(item):
     if getattr(item, "song_name", None):
         return f"{item.song_name} by {item.artist}"
@@ -299,12 +315,9 @@ def describe_music(item):
 def find_music(spoken, search):
     """The artist, song or genre a spoken request means, from Pandora's search,
     or None when nothing found is close to what was said."""
-    # "the band archspire", "the song bohemian rhapsody": search for the name.
-    filler = (r"^(?:the |a |an )?(?:band|group|artist|singer|rapper|musician|composer"
-              r"|song|track|tune|genre|style|music of|songs of) ")
-    spoken = re.sub(filler, "", skills.normalize(spoken))
+    spoken = re.sub(_FILLER, "", skills.normalize(spoken))
     title, by, artist = spoken.rpartition(" by ")
-    artist = re.sub(filler, "", artist)  # "i will survive by the band cake"
+    artist = re.sub(_FILLER, "", artist)  # "i will survive by the band cake"
     result = search(f"{title} {artist}" if by else spoken)
     candidates = []  # (likeness, preference, Pandora's score, item)
     if by:
@@ -333,6 +346,40 @@ def find_music(spoken, search):
 
 def spoken_station(station):
     return "a shuffle of your stations" if getattr(station, "is_quickmix", False) else station.name
+
+
+def _where(station):
+    return getattr(station, "where", None) or f"on {spoken_station(station)}"
+
+
+class _SongItem:
+    """A library song, shaped like a Pandora playlist item."""
+    is_ad = False
+
+    def __init__(self, song):
+        self.song_name, self.artist_name, self.audio_url = song.title, song.artist, song.url
+
+    def prepare_playback(self):
+        return self
+
+
+class LibrarySource:
+    """Songs from your library, played in order like a station that ends."""
+    token = None
+    is_quickmix = False
+    is_library = True
+
+    def __init__(self, name, songs, *, spoken=None):
+        self.name = name
+        self.spoken = spoken or name
+        self.where = "from your library"
+        self._songs = list(songs)
+        self._lock = threading.Lock()
+
+    def take(self):
+        with self._lock:
+            songs, self._songs = self._songs, []
+        return songs
 
 
 # --- Playback on one speaker --------------------------------------------------
@@ -425,7 +472,7 @@ class Session:
         prefix = "Paused: " if desired == "paused" else "This is "
         if current.is_ad:
             return f"{prefix}an advertisement."
-        return f"{prefix}{current.describe()}, on {spoken_station(self.station)}."
+        return f"{prefix}{current.describe()}, {_where(self.station)}."
 
     # The worker.
     def start(self):
@@ -552,6 +599,11 @@ class Session:
         for _ in range(MAX_FAILURES):
             track = self._take()
             if track is None:
+                if getattr(self.station, "is_library", False):
+                    with self.lock:  # The album or list has ended.
+                        self.desired = "stopped"
+                    log("music_finished", speaker=self.speaker or "default", source=self.station.name)
+                    return
                 break
             if track.prepare():
                 self.current = track
@@ -634,6 +686,8 @@ class Music:
         return path, self.url_for(path), CONTENT_TYPES[path.suffix]
 
     def playlist(self, station):
+        if getattr(station, "is_library", False):
+            return [Track(_SongItem(song), station.name, fetch=self.fetch) for song in station.take()]
         return [Track(item, station.name, fetch=self.fetch) for item in self.pandora.playlist(station)
                 if getattr(item, "audio_url", None)]
 
@@ -685,6 +739,8 @@ class Music:
             or (stations[0] if stations else None)
 
     def _remember(self, speaker, station):
+        if not station.token:
+            return  # Library selections are not stations to come back to.
         self.last[speaker or "default"] = station.token
         if self.state_path is None:
             return
@@ -733,6 +789,10 @@ MUSIC = Music()
 
 def start(data_dir, audio_dir, url_for):
     MUSIC.start(data_dir, audio_dir, url_for)
+    if LIBRARY.configured():
+        LIBRARY.cache = Path(data_dir) / "library.json"
+        LIBRARY.load()
+        LIBRARY.start()
 
 
 # --- Voice commands -------------------------------------------------------------
@@ -745,6 +805,52 @@ NO_STATIONS = ("You don't have any stations yet. "
 _NOT_MUSIC = re.compile(r"\b(?:game|games|trivia|quiz|questions|story|stories|riddles?|jokes?"
                         r"|podcasts?|audiobooks?|the news|news|timers?|alarms?|reminders?)\b")
 _ON = r"(?: on pandora| from pandora)?"
+# Which source a "play ..." asks for: "on pandora", "from my library", or either.
+_SOURCE = (r"(?:(?P<pandora> on pandora| from pandora| using pandora)"
+           r"|(?P<library> from (?:my |the )?(?:music )?library| from my music| in my library"
+           r"| from my collection))?")
+NO_LIBRARY = "Your music library isn't set up: there's no DLNA server in the settings."
+
+
+def library_ready():
+    return LIBRARY.configured() and player.ENABLED
+
+
+def _source(match):
+    groups = match.groupdict()
+    return "pandora" if groups.get("pandora") else "library" if groups.get("library") else None
+
+
+def library_find(name):
+    """A LibrarySource for a spoken song, album or artist, or None."""
+    spoken = re.sub(_FILLER, "", skills.normalize(name))
+    album = re.fullmatch(r"(?:the )?album (?P<album>.+?)(?: by (?P<artist>.+))?", spoken)
+    if album:
+        songs = LIBRARY.album(album.group("album"), album.group("artist"))
+        return LibrarySource(songs[0].album, songs, spoken=f"the album {songs[0].album}") if songs else None
+    title, by, artist = spoken.rpartition(" by ")
+    if by:
+        artist = re.sub(_FILLER, "", artist)
+        if title in {"music", "songs", "some music", "some songs", "something"}:
+            songs, found = LIBRARY.artist(artist)
+            return LibrarySource(found, songs, spoken=f"songs by {found}") if songs else None
+        songs = LIBRARY.song(title, artist)
+        return (LibrarySource(f"{songs[0].title} by {songs[0].artist}", songs) if songs else None)
+    songs, found = LIBRARY.artist(spoken)
+    if songs:
+        return LibrarySource(found, songs, spoken=f"songs by {found}")
+    songs = LIBRARY.album(spoken)
+    if songs:
+        return LibrarySource(songs[0].album, songs, spoken=f"the album {songs[0].album}")
+    songs = LIBRARY.song(spoken)
+    if songs:
+        return LibrarySource(f"{songs[0].title} by {songs[0].artist}", songs)
+    return None
+
+
+def _start_library(found):
+    MUSIC.play(_speaker(), found)
+    return f"Playing {found.spoken}, from your library."
 
 
 def _speaker():
@@ -837,6 +943,8 @@ def _feedback(positive):
     if session is None:
         return None  # "I like it" is just conversation without music.
     track = session.current
+    if getattr(session.station, "is_library", False):
+        return "Thumbs up and down only work on Pandora."
     if track is None or track.is_ad:
         return "There's no song to rate right now."
     try:
@@ -909,6 +1017,48 @@ def _stations(match, text):
     return reply + (f" And {_say_count(rest, 'more')}." if rest else "")
 
 
+@skills.skill("library_shuffle",
+              r"(?:play|shuffle|put on)(?: all)?(?: of)? my (?:music|songs|library|music library"
+              r"|own music|collection)"
+              r"|(?:play|shuffle|put on)(?: some)? (?:music|songs) from (?:my |the )?(?:music )?library")
+def _library_shuffle(match, text):
+    explicit = "library" in skills.normalize(text) or "collection" in skills.normalize(text)
+    if not library_ready():
+        return NO_LIBRARY if explicit else None  # "shuffle my music" may mean Pandora.
+    songs = LIBRARY.everything()
+    if not songs:
+        return "Your music library is empty." if explicit else None
+    MUSIC.play(_speaker(), LibrarySource("your music", songs, spoken="your music"))
+    return "Shuffling your music library."
+
+
+@skills.skill("library_refresh",
+              r"(?:refresh|update|rescan|re scan|reload|scan)(?: my| the)?(?: music)? library"
+              r"|(?:refresh|update|rescan|reload) my music")
+def _library_refresh(match, text):
+    if not LIBRARY.configured():
+        return NO_LIBRARY
+    try:
+        count = LIBRARY.refresh()
+    except Exception as exc:
+        log("library_refresh_failed", error=f"{type(exc).__name__}: {exc}"[-300:])
+        return "I couldn't reach the music server."
+    return f"Done. Your library has {_say_count(count, 'song')}."
+
+
+@skills.skill("library_count",
+              r"how many songs(?: are)?(?: do i have)?(?: in my(?: music)? library)?"
+              r"|what(?:'s| is) in my(?: music)? library", log=False)
+def _library_count(match, text):
+    if not LIBRARY.configured():
+        return NO_LIBRARY
+    songs = LIBRARY.everything()
+    artists = {song.artist for song in songs if song.artist}
+    albums = {song.album for song in songs if song.album}
+    return (f"Your library has {_say_count(len(songs), 'song')} by "
+            f"{_say_count(len(artists), 'artist')}, on {_say_count(len(albums), 'album')}.")
+
+
 @skills.skill("music_shuffle",
               r"shuffle(?: all)?(?: of)?(?: my)?(?: pandora)?(?: stations| music)?"
               r"|play (?:a )?(?:shuffle|quick ?mix)(?: of my stations)?")
@@ -929,6 +1079,10 @@ def _shuffle(match, text):
               + r"|pandora|(?:open|start|play) pandora")
 def _play_any(match, text):
     if not configured():
+        if library_ready() and LIBRARY.everything():
+            MUSIC.play(_speaker(), LibrarySource("your music", LIBRARY.everything(),
+                                                 spoken="your music"))
+            return "Shuffling your music library."
         return NOT_SET_UP
     session = MUSIC.session(_speaker())
     if session is not None:
@@ -997,6 +1151,8 @@ def _add_seed(match, text):
             if session is None:
                 return NOTHING
             station = session.station
+        if getattr(station, "is_library", False):
+            return "This is your own music, not a Pandora station."
         if getattr(station, "is_quickmix", False):
             return "I can't add music to the shuffle. Add it to one of your stations instead."
         item = find_music(name, MUSIC.pandora.search)
@@ -1027,6 +1183,8 @@ def _delete_station(match, text):
             station = session.station
         else:
             return NOTHING
+        if getattr(station, "is_library", False):
+            return "This is your own music, not a Pandora station. Nothing was deleted."
         if getattr(station, "is_quickmix", False):
             return "The shuffle can't be deleted."
         MUSIC.pandora.delete_station(station)
@@ -1034,19 +1192,29 @@ def _delete_station(match, text):
         return _pandora_failed(exc)
     log("pandora_station_deleted", station=station.name)
     for other in list(MUSIC.sessions.values()):
-        if other.station.token == station.token:
+        if other.station.token and other.station.token == station.token:
             other.stop()
     return f"Deleted {station.name}."
 
 
 @skills.skill("music_station",
               r"(?P<verb>play|start|put on|switch to|change to|change the station to|listen to)(?: my| the)?"
-              r"(?: some)?(?: (?:music|songs) by| something like| songs like| music like)?"
-              r" (?P<name>.+?)" + _ON)
+              r"(?: some)?(?P<by> (?:music|songs) by)?(?: something like| songs like| music like)?"
+              r" (?P<name>.+?)" + _SOURCE)
 def _play_station(match, text):
-    if not configured():
-        return None  # "play a game" is for the assistant.
     name = match.group("name")
+    source = _source(match)
+    searching = match.group("verb") in {"play", "put on", "listen to"}
+    if source is None and _NOT_MUSIC.search(skills.normalize(name)):
+        return None  # "play a game" is for the assistant.
+    if source != "pandora" and library_ready() and searching:
+        found = library_find(f"music by {name}" if match.group("by") else name)
+        if found is not None:
+            return _start_library(found)
+    if source == "library":
+        return f"I couldn't find {name} in your library." if library_ready() else NO_LIBRARY
+    if not configured():
+        return NOT_SET_UP if source == "pandora" else None  # "play a game" is for the assistant.
     try:
         station = match_station(name, MUSIC.pandora.stations())
         if station is not None:
