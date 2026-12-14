@@ -635,9 +635,15 @@ class Music:
 
     # Sessions
     def session(self, speaker=None):
+        """The music on a speaker. When the speaker is unknown and only one is
+        playing music, that one."""
         with self.lock:
-            session = self.sessions.get(self.cast_for(speaker))
-            return session if session is not None and session.desired != "stopped" else None
+            live = {cast: session for cast, session in self.sessions.items()
+                    if session.desired != "stopped"}
+            found = live.get(self.cast_for(speaker))
+            if found is None and speaker is None and len(live) == 1:
+                found = next(iter(live.values()))
+            return found
 
     def active(self, speaker=None):
         return self.session(speaker) is not None
@@ -870,7 +876,13 @@ _NOW = r"(?: (?:now|right now|currently|at the moment|on))?"
               + r"|name (?:this|that) (?:song|tune)", log=False)
 def _query(match, text):
     session = MUSIC.session(_speaker())
-    return session.describe() if session is not None else None
+    if session is not None:
+        return session.describe()
+    # "What is this?" may be about anything; "what song is this?" is not.
+    if re.search(r"\b(?:song|track|playing|listening|station|sings|sang|singing|tune)\b",
+                 skills.normalize(text)):
+        return NOTHING
+    return None
 
 
 @skills.skill("music_stations",

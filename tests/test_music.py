@@ -289,6 +289,15 @@ class PlaybackTests(Harness):
         self.assertEqual(session.station.name, "Miles Davis Radio")
         self.assertEqual(len(session.queue), 2)
 
+    def test_an_unknown_speaker_means_the_only_one_playing(self):
+        other = FakeCast()
+        casts = {None: self.cast, "192.0.2.11": other}
+        self.music.cast_for = lambda speaker: casts.get(speaker, self.cast)
+        self.music.play("192.0.2.11", STATIONS[0])
+        self.assertIsNotNone(self.music.session(None))
+        self.music.play(None, STATIONS[1])
+        self.assertEqual(self.music.session(None).station.name, "Miles Davis Radio")
+
     def test_the_last_station_is_remembered(self):
         self.music.play("192.0.2.10", STATIONS[2])
         again = music.Music(self.pandora, cast_for=lambda speaker: self.cast, autostart=False)
@@ -373,6 +382,8 @@ class CommandTests(Harness):
         self.assertEqual(self.say("next song"), music.NOTHING)
         self.assertEqual(self.say("pause the music"), music.NOTHING)
         self.assertIsNone(skills.handle("what is this"))
+        self.assertEqual(self.say("what song is this"), music.NOTHING)
+        self.assertEqual(self.say("what's playing"), music.NOTHING)
         self.assertIsNone(skills.handle("continue"))
         self.assertIsNone(skills.handle("I like it"))
 
