@@ -299,8 +299,12 @@ def describe_music(item):
 def find_music(spoken, search):
     """The artist, song or genre a spoken request means, from Pandora's search,
     or None when nothing found is close to what was said."""
-    spoken = skills.normalize(spoken)
+    # "the band archspire", "the song bohemian rhapsody": search for the name.
+    filler = (r"^(?:the |a |an )?(?:band|group|artist|singer|rapper|musician|composer"
+              r"|song|track|tune|genre|style|music of|songs of) ")
+    spoken = re.sub(filler, "", skills.normalize(spoken))
     title, by, artist = spoken.rpartition(" by ")
+    artist = re.sub(filler, "", artist)  # "i will survive by the band cake"
     result = search(f"{title} {artist}" if by else spoken)
     candidates = []  # (likeness, preference, Pandora's score, item)
     if by:

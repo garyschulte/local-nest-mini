@@ -73,6 +73,9 @@ CATALOG = {
                                     artists=[artist("Queen", 60)]),
     "queen": dict(artists=[artist("Queen")], songs=[song("Queen Bitch", "David Bowie", 50)]),
     "smooth jazz": dict(genre_stations=[genre("Smooth Jazz Radio")]),
+    "i will survive cake": dict(songs=[song("I Will Survive", "Gloria Gaynor"),
+                                       song("I Will Survive", "Cake", 90)]),
+    "i will survive the cure": dict(songs=[song("I Will Survive", "Gloria Gaynor")]),
     "a game": dict(artists=[artist("The Game")]),
     "xyzzy": dict(artists=[artist("Xavier Rudd", 40)]),
 }
@@ -409,6 +412,9 @@ class CommandTests(Harness):
         self.assertEqual(self.say("play archspire"), "Starting a new station: Archspire Radio.")
         self.assertEqual(self.music.session().station.name, "Archspire Radio")
         self.assertEqual(self.say("play arch spire"), "Playing Archspire Radio.")
+        self.assertEqual(self.say("play the band archspire on pandora"), "Playing Archspire Radio.")
+        self.assertEqual(self.say("play the song bohemian rhapsody by queen"),
+                         "Starting a new station: Bohemian Rhapsody Radio.")
         self.assertEqual(len([s for s in self.pandora._stations if s.name == "Archspire Radio"]), 1)
 
     def test_play_a_song_or_genre_or_music_by_an_artist(self):
@@ -417,6 +423,13 @@ class CommandTests(Harness):
         self.assertEqual(self.say("play bohemian rhapsody by queen"), "Playing Bohemian Rhapsody Radio.")
         self.assertEqual(self.say("play music by queen"), "Starting a new station: Queen Radio.")
         self.assertEqual(self.say("put on smooth jazz"), "Starting a new station: Smooth Jazz Radio.")
+
+    def test_the_artist_picks_the_version_of_a_song(self):
+        item = music.find_music("i will survive by the band cake", self.pandora.search)
+        self.assertEqual((item.song_name, item.artist), ("I Will Survive", "Cake"))
+        self.assertEqual(self.pandora.searches[-1], "i will survive cake")
+        # Only another artist's version found: nothing, rather than the wrong one.
+        self.assertIsNone(music.find_music("i will survive by the cure", self.pandora.search))
 
     def test_unknown_music_and_non_music(self):
         self.assertEqual(self.say("play xyzzy"), "I couldn't find xyzzy on Pandora.")
