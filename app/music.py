@@ -6,6 +6,11 @@ through the same Cast player that rings alarms. Voice commands, all local:
 
     play pandora / play some music           (the last station, else shuffle)
     play jazz radio / switch to jazz         (one of your stations, by name)
+    play archspire / play music by queen     (a new station from an artist,
+    play bohemian rhapsody by queen           song or genre, if none matches)
+    create a station for archspire
+    add megadeth to this station
+    delete this station / delete the jazz station
     shuffle my stations
     next / skip this song
     pause / resume
@@ -219,6 +224,22 @@ class Pandora:
             extra = None
         return list(self._call(lambda client: client.get_playlist(station.token, extra)))
 
+    def search(self, text):
+        return self._call(lambda client: client.search(
+            text, include_near_matches=True, include_genre_stations=True))
+
+    def create_station(self, item):
+        station = self._call(lambda _client: item.create_station())
+        self._stations = None
+        return station
+
+    def add_seed(self, item, station):
+        return self._call(lambda client: client.add_music(item.token, station.token))
+
+    def delete_station(self, station):
+        self._call(lambda client: client.delete_station(station.token))
+        self._stations = None
+
     def feedback(self, track, positive):
         return self._call(lambda _client: track.item.thumbs_up() if positive
                           else track.item.thumbs_down())
@@ -232,7 +253,8 @@ def _clean_name(text):
 
 def match_station(spoken, stations):
     """The station a spoken name means, or None when nothing is close."""
-    want = _clean_name(spoken)
+    want = _clean_name(re.sub(r"^(?:some|a little|a bit of|more) ", "", skills.normalize(spoken or "")))
+    want = re.sub(r" (?:music|songs)$", "", want)
     if not want:
         return None
     best, best_score = None, 0.0
@@ -245,13 +267,64 @@ def match_station(spoken, stations):
         if want == name:
             return station
         score = difflib.SequenceMatcher(None, want, name).ratio()
-        # One name inside the other, as whole words ("jazz" in "smooth jazz").
-        if ((len(want) >= 3 and re.search(rf"\b{re.escape(want)}\b", name))
-                or (len(name) >= 3 and re.search(rf"\b{re.escape(name)}\b", want))):
+        # What was said, as whole words of the name ("miles davis" in "miles
+        # davis radio"). Not the reverse: "smooth jazz" is not "jazz".
+        if len(want) >= 3 and re.search(rf"\b{re.escape(want)}\b", name):
             score = max(score, 0.85)
         if score > best_score:
             best, best_score = station, score
     return best if best_score >= 0.75 else None
+
+
+def _plain(text):
+    return re.sub(r"^(?:the|a|an) ", "", skills.normalize(text or ""))
+
+
+def _similar(a, b):
+    """How alike two names are, also ignoring spaces: "arch spire" is "Archspire"."""
+    a, b = _plain(a), _plain(b)
+    if not a or not b:
+        return 0.0
+    squash = lambda text: re.sub(r"[^a-z0-9]", "", text)
+    return max(difflib.SequenceMatcher(None, a, b).ratio(),
+               difflib.SequenceMatcher(None, squash(a), squash(b)).ratio())
+
+
+def describe_music(item):
+    if getattr(item, "song_name", None):
+        return f"{item.song_name} by {item.artist}"
+    return getattr(item, "artist", None) or getattr(item, "station_name", None) or "that"
+
+
+def find_music(spoken, search):
+    """The artist, song or genre a spoken request means, from Pandora's search,
+    or None when nothing found is close to what was said."""
+    spoken = skills.normalize(spoken)
+    title, by, artist = spoken.rpartition(" by ")
+    result = search(f"{title} {artist}" if by else spoken)
+    candidates = []  # (likeness, preference, Pandora's score, item)
+    if by:
+        for song in result.songs or ():
+            likeness = (_similar(title, song.song_name) + _similar(artist, song.artist)) / 2
+            candidates.append((likeness, 2, song.score or 0, song))
+        for found in result.artists or ():  # "play music by queen"
+            if not title or title in {"music", "songs", "some music", "some songs"}:
+                candidates.append((_similar(artist, found.artist), 3, found.score or 0, found))
+    else:
+        for found in result.artists or ():
+            likeness = _similar(spoken, found.artist)
+            if getattr(found, "likely_match", False):
+                likeness = max(likeness, 0.8)
+            candidates.append((likeness, 3, found.score or 0, found))
+        for genre in result.genre_stations or ():
+            name = re.sub(r" (?:radio|station)$", "", _plain(genre.station_name))
+            candidates.append((_similar(spoken, name), 2, genre.score or 0, genre))
+        for song in result.songs or ():
+            candidates.append((_similar(spoken, song.song_name), 1, song.score or 0, song))
+    if not candidates:
+        return None
+    best = max(candidates, key=lambda entry: entry[:3])
+    return best[3] if best[0] >= 0.75 else None
 
 
 def spoken_station(station):
@@ -656,6 +729,11 @@ def start(data_dir, audio_dir, url_for):
 
 NOT_SET_UP = "Music isn't set up: there's no Pandora login in the settings."
 NOTHING = "There's no music playing."
+NO_STATIONS = ("You don't have any stations yet. "
+               "Say play and an artist or a song, like play Miles Davis, to start one.")
+# "play ..." that is not music, for the assistant.
+_NOT_MUSIC = re.compile(r"\b(?:game|games|trivia|quiz|questions|story|stories|riddles?|jokes?"
+                        r"|podcasts?|audiobooks?|the news|news|timers?|alarms?|reminders?)\b")
 _ON = r"(?: on pandora| from pandora)?"
 
 
@@ -800,7 +878,7 @@ def _stations(match, text):
     except Exception as exc:
         return _pandora_failed(exc)
     if not stations:
-        return "You don't have any Pandora stations yet."
+        return NO_STATIONS
     names = [station.name for station in stations]
     spoken = names[:15]
     rest = len(names) - len(spoken)
@@ -824,6 +902,7 @@ def _shuffle(match, text):
 
 @skills.skill("music_play",
               r"(?:play|start|put on|turn on)(?: some| my| the)? (?:music|pandora|radio|tunes)" + _ON
+              + r"|(?:play|put on)(?: me)? (?:something|anything|a song|some songs|songs)"
               + r"|pandora|(?:open|start|play) pandora")
 def _play_any(match, text):
     if not configured():
@@ -836,17 +915,130 @@ def _play_any(match, text):
         station = MUSIC.last_station(_speaker())
     except Exception as exc:
         return _pandora_failed(exc)
-    return _start(station) if station else "You don't have any Pandora stations yet."
+    return _start(station) if station else NO_STATIONS
+
+
+def _station_for(name, *, create):
+    """(station, created) for a spoken artist, song or genre: an existing
+    station for it, else (if create) a new one. None if Pandora has no match."""
+    item = find_music(name, MUSIC.pandora.search)
+    if item is None:
+        return None
+    # Pandora names a new station after its seed: "Archspire Radio".
+    names = {_clean_name(describe_music(item)), _clean_name(getattr(item, "song_name", None) or "")} - {""}
+    existing = next((station for station in MUSIC.pandora.stations()
+                     if _clean_name(station.name) in names), None)
+    if existing is not None or not create:
+        return (existing, False) if existing is not None else None
+    station = MUSIC.pandora.create_station(item)
+    log("pandora_station_created", station=station.name, seed=describe_music(item))
+    return station, True
+
+
+@skills.skill("music_create",
+              r"(?:create|make|start|build|set up|add)(?: me)?(?: a| an)?(?: new)?(?: pandora)? station"
+              r" (?:for|from|of|with|based on|like|playing) (?P<name>.+)"
+              r"|(?:create|make|build|set up)(?: me)?(?: a| an)?(?: new)? (?P<name2>.+?) station")
+def _create(match, text):
+    if not configured():
+        return NOT_SET_UP
+    name = match.group("name") or match.group("name2")
+    try:
+        found = _station_for(name, create=True)
+    except Exception as exc:
+        return _pandora_failed(exc)
+    if found is None:
+        return f"I couldn't find {name} on Pandora."
+    station, created = found
+    said = f"Created {station.name}." if created else f"You already have {station.name}."
+    if MUSIC.active(_speaker()):  # Don't interrupt what's playing.
+        return f"{said} Say play {station.name} to switch to it."
+    MUSIC.play(_speaker(), station)
+    return f"{said} Playing it now."
+
+
+@skills.skill("music_add_seed",
+              r"add (?P<name>.+?) to (?:this|the|my)(?: current)? station"
+              r"|add (?P<name2>.+?) to (?:the |my )?(?P<station>.+?)(?: station| radio)")
+def _add_seed(match, text):
+    if not configured():
+        return None
+    name = match.group("name") or match.group("name2")
+    try:
+        if match.group("station"):
+            station = match_station(match.group("station"), MUSIC.pandora.stations())
+            if station is None:
+                return None  # "add milk to the shopping list" is not about music.
+        else:
+            session = MUSIC.session(_speaker())
+            if session is None:
+                return NOTHING
+            station = session.station
+        if getattr(station, "is_quickmix", False):
+            return "I can't add music to the shuffle. Add it to one of your stations instead."
+        item = find_music(name, MUSIC.pandora.search)
+        if item is None:
+            return f"I couldn't find {name} on Pandora."
+        MUSIC.pandora.add_seed(item, station)
+    except Exception as exc:
+        return _pandora_failed(exc)
+    log("pandora_seed_added", station=station.name, seed=describe_music(item))
+    return f"Added {describe_music(item)} to {station.name}."
+
+
+@skills.skill("music_delete_station",
+              r"(?:delete|remove)(?: the| my)? (?:this|current|this current) station"
+              r"|(?:delete|remove)(?: the| my)? (?P<name>.+?) station"
+              r"|(?:delete|remove)(?: the| my)? station (?:called |named )?(?P<name2>.+)")
+def _delete_station(match, text):
+    if not configured():
+        return None
+    name = match.group("name") or match.group("name2")
+    session = MUSIC.session(_speaker())
+    try:
+        if name:
+            station = match_station(name, MUSIC.pandora.stations())
+            if station is None:
+                return f"You don't have a station called {name}."
+        elif session is not None:
+            station = session.station
+        else:
+            return NOTHING
+        if getattr(station, "is_quickmix", False):
+            return "The shuffle can't be deleted."
+        MUSIC.pandora.delete_station(station)
+    except Exception as exc:
+        return _pandora_failed(exc)
+    log("pandora_station_deleted", station=station.name)
+    for other in list(MUSIC.sessions.values()):
+        if other.station.token == station.token:
+            other.stop()
+    return f"Deleted {station.name}."
 
 
 @skills.skill("music_station",
-              r"(?:play|start|put on|switch to|change to|change the station to|listen to)"
-              r"(?: my| the)? (?P<name>.+?)" + _ON)
+              r"(?P<verb>play|start|put on|switch to|change to|change the station to|listen to)(?: my| the)?"
+              r"(?: some)?(?: (?:music|songs) by| something like| songs like| music like)?"
+              r" (?P<name>.+?)" + _ON)
 def _play_station(match, text):
     if not configured():
         return None  # "play a game" is for the assistant.
+    name = match.group("name")
     try:
-        station = match_station(match.group("name"), MUSIC.pandora.stations())
+        station = match_station(name, MUSIC.pandora.stations())
+        if station is not None:
+            return _start(station)
+        # Only "play" and friends search Pandora: "start a timer" is not music.
+        if (match.group("verb") not in {"play", "put on", "listen to"}
+                or _NOT_MUSIC.search(skills.normalize(name))):
+            return None
+        found = _station_for(name, create=True)
     except Exception as exc:
         return _pandora_failed(exc)
-    return _start(station) if station else None
+    if found is None:
+        return f"I couldn't find {name} on Pandora."
+    station, created = found
+    MUSIC.play(_speaker(), station)
+    if created:
+        return f"Starting a new station: {station.name}."
+    return f"Playing {station.name}."

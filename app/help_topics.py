@@ -85,6 +85,10 @@ add("forget", "forgetting everything",
 
 add("music", "music from Pandora",
     "Say play Pandora for your last station, or play and a station's name, like play jazz radio. "
+    "Say play and an artist, a song, or a style, like play Miles Davis, "
+    "and I'll start a station for it. "
+    "Say create a station for, add Miles Davis to this station, or delete this station "
+    "to manage them. "
     "Say shuffle my stations to mix them all. "
     "While it plays, say next, pause, resume, or stop the music. "
     "Ask what's playing to hear the song. "

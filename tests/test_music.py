@@ -53,11 +53,57 @@ class FakeCast:
         self.status.update(state="IDLE", idle_reason="FINISHED")
 
 
+def artist(name, score=100):
+    return SimpleNamespace(artist=name, token=f"R-{name}", score=score, likely_match=False)
+
+
+def song(title, by, score=100):
+    return SimpleNamespace(song_name=title, artist=by, token=f"S-{title}", score=score)
+
+
+def genre(name, score=100):
+    return SimpleNamespace(station_name=name, token=f"G-{name}", score=score)
+
+
+CATALOG = {
+    "archspire": dict(artists=[artist("Archspire"), artist("Arch Enemy", 80)]),
+    "arch spire": dict(artists=[artist("Archspire", 90)]),
+    "megadeth": dict(artists=[artist("Megadeth")]),
+    "bohemian rhapsody queen": dict(songs=[song("Bohemian Rhapsody", "Queen")],
+                                    artists=[artist("Queen", 60)]),
+    "queen": dict(artists=[artist("Queen")], songs=[song("Queen Bitch", "David Bowie", 50)]),
+    "smooth jazz": dict(genre_stations=[genre("Smooth Jazz Radio")]),
+    "a game": dict(artists=[artist("The Game")]),
+    "xyzzy": dict(artists=[artist("Xavier Rudd", 40)]),
+}
+
+
 class FakePandora:
     def __init__(self, stations=STATIONS):
-        self._stations = stations
+        self._stations = list(stations)
         self.served = 0
         self.feedback_given = []
+        self.searches = []
+        self.seeds = []
+
+    def search(self, text):
+        self.searches.append(text)
+        found = CATALOG.get(text.strip(), {})
+        return SimpleNamespace(songs=found.get("songs", []), artists=found.get("artists", []),
+                               genre_stations=found.get("genre_stations", []))
+
+    def create_station(self, item):
+        name = (getattr(item, "song_name", None) or getattr(item, "artist", None)
+                or item.station_name.replace(" Radio", "")) + " Radio"
+        created = station(name)
+        self._stations.append(created)
+        return created
+
+    def add_seed(self, item, chosen):
+        self.seeds.append((item.token, chosen.name))
+
+    def delete_station(self, chosen):
+        self._stations.remove(chosen)
 
     def stations(self, *, fresh=False):
         return self._stations
@@ -341,6 +387,47 @@ class CommandTests(Harness):
         self.assertEqual(self.say("pause"), "Paused.")
         self.assertEqual(self.say("resume the music"), "Resuming.")
         self.assertEqual(self.say("skip"), "Skipping.")
+
+    def test_play_an_artist_creates_a_station_once(self):
+        self.assertEqual(self.say("play archspire"), "Starting a new station: Archspire Radio.")
+        self.assertEqual(self.music.session().station.name, "Archspire Radio")
+        self.assertEqual(self.say("play arch spire"), "Playing Archspire Radio.")
+        self.assertEqual(len([s for s in self.pandora._stations if s.name == "Archspire Radio"]), 1)
+
+    def test_play_a_song_or_genre_or_music_by_an_artist(self):
+        self.assertEqual(self.say("play bohemian rhapsody by queen"),
+                         "Starting a new station: Bohemian Rhapsody Radio.")
+        self.assertEqual(self.say("play bohemian rhapsody by queen"), "Playing Bohemian Rhapsody Radio.")
+        self.assertEqual(self.say("play music by queen"), "Starting a new station: Queen Radio.")
+        self.assertEqual(self.say("put on smooth jazz"), "Starting a new station: Smooth Jazz Radio.")
+
+    def test_unknown_music_and_non_music(self):
+        self.assertEqual(self.say("play xyzzy"), "I couldn't find xyzzy on Pandora.")
+        self.assertIsNone(skills.handle("play a game"))
+        self.assertIsNone(skills.handle("start archspire"))  # only "play" searches
+        self.assertNotIn("a timer for ten minutes", self.pandora.searches)
+        self.assertEqual(self.pandora.searches, ["xyzzy"])
+
+    def test_create_add_and_delete_stations(self):
+        self.assertEqual(self.say("create a station for megadeth"),
+                         "Created Megadeth Radio. Playing it now.")
+        self.assertEqual(self.say("make an archspire station"),
+                         "Created Archspire Radio. Say play Archspire Radio to switch to it.")
+        self.assertEqual(self.say("add archspire to this station"), "Added Archspire to Megadeth Radio.")
+        self.assertEqual(self.say("add megadeth to jazz radio"), "Added Megadeth to Jazz Radio.")
+        self.assertEqual(self.pandora.seeds, [("R-Archspire", "Megadeth Radio"),
+                                              ("R-Megadeth", "Jazz Radio")])
+        self.assertIsNone(skills.handle("add milk to the shopping list"))
+        self.assertEqual(self.say("delete the archspire station"), "Deleted Archspire Radio.")
+        self.assertTrue(self.music.active())
+        self.assertEqual(self.say("delete this station"), "Deleted Megadeth Radio.")
+        self.assertFalse(self.music.active())
+        self.assertEqual(self.say("delete the polka station"), "You don't have a station called polka.")
+
+    def test_a_new_account_is_told_how_to_start(self):
+        self.pandora._stations = []
+        self.assertEqual(self.say("play pandora"), music.NO_STATIONS)
+        self.assertEqual(self.say("what stations do I have"), music.NO_STATIONS)
 
     def test_listing_stations(self):
         self.assertEqual(self.say("what stations do I have"),

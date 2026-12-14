@@ -729,6 +729,10 @@ It needs `PLAYER_ENABLED=1` and the Cast setup above. The image must include
 | --- | --- |
 | "play Pandora" / "play some music" | the last station played on that speaker; the first time, a shuffle of all your stations |
 | "play jazz radio" / "switch to Miles Davis" / "put on today's hits" | one of your stations, matched loosely by name |
+| "play Archspire" / "play music by Queen" / "play Bohemian Rhapsody by Queen" / "put on smooth jazz" | no station by that name: search Pandora for the artist, song or style, then play your station for it, creating one if needed |
+| "create a station for Archspire" / "make an Archspire station" | create it; it starts playing unless music already is |
+| "add Megadeth to this station" / "add Megadeth to jazz radio" | add another artist or song to a station's mix |
+| "delete this station" / "delete the jazz station" | delete it from your account |
 | "shuffle my stations" | Pandora's shuffle of all of them |
 | "next" / "skip this song" | the next track |
 | "pause" / "resume" | pause and continue |
@@ -737,6 +741,16 @@ It needs `PLAYER_ENABLED=1` and the Cast setup above. The image must include
 | "thumbs up" / "I like this song" | rate it up |
 | "thumbs down" / "I don't like this song" | rate it down; Pandora won't play it on that station again, and it skips |
 | "what stations do I have" | list them |
+
+**Starting from nothing.** A new Pandora account has no stations, so start
+with "play" and an artist, a song or a style. Only "play", "put on" and
+"listen to" search Pandora; "start" and "switch to" only pick from your
+stations, so "start a timer" can never become a station. A match must be
+close to what was said (speech recognition writing "arch spire" still finds
+Archspire), otherwise you hear "I couldn't find ... on Pandora". "Play a game",
+"play trivia" and similar go to the assistant. A song seeds a station of
+similar music: Pandora radio cannot play one chosen song on demand, and the
+seed song is not guaranteed to come first.
 
 **Sharing the speaker.** The wake word pauses the music, the same way it
 silences an alarm, so the question can be heard. It resumes once the reply
