@@ -726,16 +726,16 @@ model.
 
 ### Which voice is answering
 
-Skill replies and alarms are spoken in the model's own voice, lowered
-by `SKILL_PITCH` semitones (default 3 lower). So you can tell by ear whether a
+Skill replies and alarms are spoken in the model's own voice, shifted
+by `SKILL_PITCH` semitones (default 3 higher). So you can tell by ear whether a
 command was understood as a command or went to the model. The speed is
-unchanged: ffmpeg resamples the speech to lower it, then restores the tempo.
+unchanged: ffmpeg resamples the speech to shift it, then restores the tempo.
 If the shift fails, the unshifted speech is played and `pitch_shift_failed` is
 logged.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `SKILL_PITCH` | `-3` | semitones; negative is lower, `0` turns it off. Beyond about ±5 it starts to sound processed |
+| `SKILL_PITCH` | `3` | semitones; positive is higher, negative lower, `0` turns it off. Beyond about ±5 it starts to sound processed |
 | `SKILL_VOICE` | `alba` | a different voice for skills instead (combines with the pitch): a Piper voice name such as `en_GB-northern_english_male-medium`, or with Pocket a Pocket voice such as `marius` |
 
 To use another voice, fetch it with the TTS models (only missing files are

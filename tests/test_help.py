@@ -63,6 +63,8 @@ class HelpTests(unittest.TestCase):
     def test_voice_wording_follows_the_settings(self):
         with patch.object(skills, "PITCH", -3.0):
             self.assertIn("Built-in commands answer in this lower voice.", say("help"))
+        with patch.object(skills, "PITCH", 3.0):
+            self.assertIn("Built-in commands answer in this higher voice.", say("help"))
         with patch.object(skills, "PITCH", 0.0), patch.object(skills, "VOICE", "alba"):
             self.assertNotIn("voice", say("help"))
             self.assertNotIn("voice", say("help with the assistant"))

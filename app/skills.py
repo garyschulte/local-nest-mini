@@ -50,12 +50,12 @@ _SKILL_TASKS_KEPT = 256
 
 # Skill replies and alarms sound different from the language model, so you can
 # tell by ear which one answered: the same voice (SKILL_VOICE, default Alba,
-# the model's) shifted by SKILL_PITCH semitones. Negative is lower; 0 is off.
+# the model's) shifted by SKILL_PITCH semitones. Positive is higher, negative lower; 0 is off.
 VOICE = os.environ.get("SKILL_VOICE", "alba").strip().lower()
 try:
-    PITCH = float(os.environ.get("SKILL_PITCH", "-3"))
+    PITCH = float(os.environ.get("SKILL_PITCH", "3"))
 except ValueError:
-    PITCH = -3.0
+    PITCH = 3.0
 
 
 def mark_skill_turn(task_id) -> None:
