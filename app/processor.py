@@ -548,9 +548,10 @@ def respond(text: str, *, on_sentence=None, check=None, task_id=None, speaker=No
                     _history.extend(({"role": "user", "content": text},
                                      {"role": "assistant", "content": reply}))
                 # Streaming replies are spoken from this callback; without it a
-                # skill's answer would be silent when LLM streaming is on.
+                # skill's answer would be silent when LLM streaming is on. Split it
+                # so a long answer starts playing after its first sentence.
                 if on_sentence:
-                    on_sentence(reply)
+                    _speak_sentences(reply, on_sentence)
             else:
                 user_message = {"role": "user", "content": text}
                 messages = [*_history, user_message]
@@ -581,8 +582,15 @@ def respond(text: str, *, on_sentence=None, check=None, task_id=None, speaker=No
         else:
             reply = f"Не получилось сгенерировать ответ. Диктую ошибку: {error}"
         if on_sentence:
-            on_sentence(reply)
+            _speak_sentences(reply, on_sentence)
         return reply
+
+
+def _speak_sentences(text, on_sentence) -> None:
+    """Hand a finished reply to a streaming callback one sentence at a time."""
+    lines = LineBuffer(on_sentence)
+    lines.feed(text)
+    lines.finish()
 
 
 def _measure(message, chars) -> None:

@@ -7,4 +7,4 @@ export PYTHONNOUSERSITE=1
 models/fast-tts-env/bin/python -m pip install -r requirements-fast-tts.txt
 models/fast-tts-env/bin/python host/download-fast-tts.py
 models/fast-tts-env/bin/python -I app/fast_tts_worker.py --assets models/fast-tts --check
-echo 'Silero v5.6 / Xenia and Pocket TTS 2M / Alba ready offline.'
+echo 'Silero v5.6 / Xenia, Piper and Pocket TTS 2M / Alba ready offline.'

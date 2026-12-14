@@ -460,7 +460,7 @@ def synthesize(text: str, lang: str = "en", task_id: str | None = None, *, cpu_o
             raise ValueError("text must contain speech, not only sound tags")
         TASKS.check(task_id)
         if task_id:
-            TASKS.start(task_id, "tts", engine=FAST_TTS_MODELS[lang])
+            TASKS.start(task_id, "tts", engine=FAST_TTS.model(lang))
         report = FAST_TTS.synthesize(text, lang, output, check=lambda: TASKS.check(task_id),
                                      voice=skills.voice_for(task_id) if lang == "en" else None)
         semitones = skills.pitch_for(task_id)
@@ -777,8 +777,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {
                 "stt": str(STT_MODEL),
                 "tts_backend": TTS_BACKEND,
-                "tts_en": FAST_TTS_MODELS["en"] if TTS_BACKEND == "silero_pocket" else OMNIVOICE_MODEL_NAME,
-                "tts_ru": FAST_TTS_MODELS["ru"] if TTS_BACKEND == "silero_pocket" else OMNIVOICE_MODEL_NAME,
+                "tts_en": FAST_TTS.model("en") if TTS_BACKEND == "silero_pocket" else OMNIVOICE_MODEL_NAME,
+                "tts_ru": FAST_TTS.model("ru") if TTS_BACKEND == "silero_pocket" else OMNIVOICE_MODEL_NAME,
             })
             return
         if path == "/tasks":

@@ -1,4 +1,4 @@
-"""Cancellable client for a resident Silero/Pocket worker in its own environment."""
+"""Cancellable client for a resident Silero/Piper/Pocket worker in its own environment."""
 
 import json
 import os
@@ -11,7 +11,11 @@ import time
 
 ASSET_FILES = ("silero-v5_6_ru.pt", "pocket.yaml", "pocket-model.safetensors",
                "pocket-tokenizer.model", "pocket-alba.safetensors")
-MODELS = {"ru": "Silero v5.6 / Xenia", "en": "Pocket TTS 2M / Alba"}
+# Labels until the worker reports which engines it actually loaded.
+MODELS = {"ru": "Silero v5.6 / Xenia",
+          "en": (f"Piper / {os.environ.get('PIPER_VOICE', 'en_GB-alba-medium').strip()}"
+                 if os.environ.get("FAST_TTS_ENGLISH", "piper").strip().lower() == "piper"
+                 else "Pocket TTS 2M / Alba")}
 
 
 class FastTTS:
@@ -22,6 +26,11 @@ class FastTTS:
         self.lock = threading.Lock()
         self.proc = None
         self.responses = None
+        self.engines = {}
+
+    def model(self, lang):
+        """The engine that speaks lang, as the running worker reported it."""
+        return self.engines.get(lang) or MODELS.get(lang, lang)
 
     def available(self):
         return self.python.is_file() and all((self.assets / name).is_file() for name in ASSET_FILES)
@@ -81,8 +90,10 @@ class FastTTS:
                 channel.put(None)
 
         threading.Thread(target=read, args=(self.proc.stdout,), daemon=True).start()
-        if not self._receive(check, 60).get("ready"):
+        ready = self._receive(check, 60)
+        if not ready.get("ready"):
             raise RuntimeError("Speech model worker did not become ready")
+        self.engines = dict(ready.get("engines") or {})
 
     def _acquire(self, check):
         while not self.lock.acquire(timeout=.05):

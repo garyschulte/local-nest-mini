@@ -51,6 +51,17 @@ class ResidentTTSTests(unittest.TestCase):
         result = self.client.synthesize("Speech.", "en", self.root / "b.wav", voice="marius")
         self.assertEqual(result["voice"], "marius")
 
+    def test_engine_names_come_from_the_worker_once_it_is_ready(self):
+        self.assertEqual(self.client.model("ru"), "Silero v5.6 / Xenia")
+        worker = self.root / "engines.py"
+        worker.write_text('import json; print(json.dumps({"ready": True, "engines": '
+                          '{"en": "Piper / en_GB-alba-medium"}}), flush=True); input()')
+        client = FastTTS(sys.executable, self.root, worker=worker)
+        self.addCleanup(client.close)
+        client.warm()
+        self.assertEqual(client.model("en"), "Piper / en_GB-alba-medium")
+        self.assertEqual(client.model("ru"), "Silero v5.6 / Xenia")
+
     def test_worker_exit_removes_partial_audio_and_next_request_recovers(self):
         output = self.root / "speech.wav"
         with self.assertRaisesRegex(RuntimeError, "worker exited"):

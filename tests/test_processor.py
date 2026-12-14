@@ -502,6 +502,13 @@ class ProcessorTests(unittest.TestCase):
         self.assertEqual(lines, ["Verified."])
         self.assertEqual(self.api.requests[-1]["body"]["tool_choice"], "none")
 
+    def test_a_skill_reply_streams_sentence_by_sentence(self):
+        reply = "We talked about tea. You prefer green. Then the weather."
+        lines = []
+        with patch.object(processor.skills, "handle", return_value=("demo", reply, False)):
+            self.assertEqual(processor.respond("Summarize", on_sentence=lines.append), reply)
+        self.assertEqual(lines, ["We talked about tea.", "You prefer green.", "Then the weather."])
+
     def test_broken_stream_does_not_commit_partial_history(self):
         self.api.content_type = "text/event-stream"
         self.api.body = self.sse({"content": "Unfinished text"}, finish=None)
@@ -509,7 +516,7 @@ class ProcessorTests(unittest.TestCase):
         with patch.dict(os.environ, {"LLM_STREAMING": "1"}):
             result = processor.respond("Hello", on_sentence=lines.append)
         self.assertIn("stream ended before completion", result)
-        self.assertEqual(lines, [result])
+        self.assertEqual(" ".join(lines), result)
         self.assertEqual(list(processor._history), [])
 
     def test_stream_cancellation_does_not_commit_or_speak_error(self):

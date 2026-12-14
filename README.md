@@ -182,8 +182,10 @@ receiver SDK, then restart. The proxy serves a local WAV receiver at the Nest's
 default receiver URL; other Google requests stay blocked. No receiver assets
 are downloaded at runtime.
 
-**Silero v5.6 / Xenia** for Russian and **Pocket TTS 2M / Alba** for English are
-the default (`TTS_BACKEND=silero_pocket`). Run `bash host/setup-fast-tts.sh` to
+**Silero v5.6 / Xenia** for Russian and **Piper / en_GB-alba-medium** for English
+are the default (`TTS_BACKEND=silero_pocket`). **Pocket TTS 2M / Alba** speaks
+English instead when the Piper voice is missing or `FAST_TTS_ENGLISH=pocket`;
+Piper is several times faster on small CPUs. Run `bash host/setup-fast-tts.sh` to
 prepare the separate CPU environment and local assets, then restart the service.
 Both models warm up at startup and remain resident across requests, using two
 CPU threads by default. `FAST_TTS_THREADS`, `FAST_TTS_PYTHON`, and `FAST_TTS_DIR`
