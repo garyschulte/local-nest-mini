@@ -128,16 +128,23 @@ def normalize(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def register(name, pattern, handler, *, record=False, log=True) -> None:
-    """Claim utterances fully matching pattern. Earlier registrations win."""
-    _SKILLS.append((name, re.compile(pattern), handler, record))
+def register(name, pattern, handler, *, record=False, log=True, before=()) -> None:
+    """Claim utterances fully matching pattern. Earlier registrations win;
+    before names skills this one must be tried ahead of, whatever the import
+    order (a skill not registered yet will come later anyway)."""
+    entry = (name, re.compile(pattern), handler, record)
+    ahead = [index for index, (other, *_rest) in enumerate(_SKILLS) if other in set(before)]
+    if ahead:
+        _SKILLS.insert(min(ahead), entry)
+    else:
+        _SKILLS.append(entry)
     if not log:
         _UNLOGGED.add(name)
 
 
-def skill(name, pattern, *, record=False, log=True):
+def skill(name, pattern, *, record=False, log=True, before=()):
     def decorate(handler):
-        register(name, pattern, handler, record=record, log=log)
+        register(name, pattern, handler, record=record, log=log, before=before)
         return handler
     return decorate
 

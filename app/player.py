@@ -197,6 +197,42 @@ class _Player:
     def set_muted(self, muted):
         return self._with_cast(lambda cast: cast.set_volume_muted(bool(muted)))
 
+    # Music: non-blocking media control, so a long-running session can load a
+    # track, watch it and pause or resume it while sharing the speaker.
+    def media_load(self, url, content_type, *, position=0.0, title=None, artist=None):
+        metadata = {"metadataType": 3, "title": title or "", "artist": artist or ""}
+        def load(cast):
+            cast.media_controller.play_media(
+                url, content_type, title=title, current_time=position or None,
+                stream_type="BUFFERED", metadata=metadata)
+        return self._with_cast(load)
+
+    def media_status(self):
+        """What the speaker's media player reports: content, state and position."""
+        def read(cast):
+            media = cast.media_controller
+            status = media.status
+            now = time.monotonic()
+            if now - getattr(self, "_status_asked", 0) > 2:
+                self._status_asked = now
+                try:
+                    media.update_status()
+                except Exception:
+                    pass
+            return {"content_id": status.content_id, "state": status.player_state,
+                    "idle_reason": status.idle_reason,
+                    "position": status.adjusted_current_time or status.current_time or 0.0}
+        return self._with_cast(read)
+
+    def media_pause(self):
+        return self._with_cast(lambda cast: cast.media_controller.pause())
+
+    def media_play(self):
+        return self._with_cast(lambda cast: cast.media_controller.play())
+
+    def media_stop(self):
+        return self._with_cast(lambda cast: self._stop_media(cast.media_controller))
+
     def stop(self, url):
         with self._lock:
             if self._cast is not None:

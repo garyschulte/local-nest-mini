@@ -1,0 +1,852 @@
+"""Pandora radio on the speakers, controlled by voice.
+
+The assistant is the Pandora client: it signs in with PANDORA_USER and
+PANDORA_PASSWORD, downloads each track and casts it to the speaker that asked,
+through the same Cast player that rings alarms. Voice commands, all local:
+
+    play pandora / play some music           (the last station, else shuffle)
+    play jazz radio / switch to jazz         (one of your stations, by name)
+    shuffle my stations
+    next / skip this song
+    pause / resume
+    stop the music / stop                    ("stop" alone when no alarm rings)
+    what's playing / what song is this
+    thumbs up / I like this song
+    thumbs down / I don't like this song     (also skips it)
+    what stations do I have
+
+Sharing the speaker: the wake word pauses the music so the question can be
+heard, and it resumes once the reply has been spoken. An alarm or announcement
+takes the speaker over; the music resumes where it left off when it ends.
+Pausing on the speaker itself (its touch control) is respected.
+
+This uses Pandora's unofficial partner API, the one the open-source clients
+pianobar and pydora use, with the Android partner keys published for them. It
+is not a public API: it is against Pandora's terms of use and can stop working
+when Pandora changes it.
+"""
+
+from collections import deque
+import difflib
+import functools
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import threading
+import time
+import urllib.request
+import uuid
+
+from . import player, skills
+
+USER = os.environ.get("PANDORA_USER", "").strip()
+PASSWORD = os.environ.get("PANDORA_PASSWORD", "")
+# Published partner credentials (https://6xq.net/pandora-apidoc/json/partners/).
+PARTNER = {
+    "PARTNER_USER": os.environ.get("PANDORA_PARTNER_USER", "android"),
+    "PARTNER_PASSWORD": os.environ.get("PANDORA_PARTNER_PASSWORD", "AC7IBG09A3DTSYM4R41UJWL07VLN8JI7"),
+    "DEVICE": os.environ.get("PANDORA_DEVICE", "android-generic"),
+    "DECRYPTION_KEY": os.environ.get("PANDORA_DECRYPTION_KEY", "R=U!LH$O2B#"),
+    "ENCRYPTION_KEY": os.environ.get("PANDORA_ENCRYPTION_KEY", "6#26FRL$ZWD"),
+    "API_HOST": os.environ.get("PANDORA_API_HOST", "tuner.pandora.com/services/json/"),
+}
+# "mp3" asks for Pandora's 128 kbit/s MP3, which needs a paid subscription.
+AUDIO = os.environ.get("PANDORA_AUDIO", "default").strip().lower()
+NETWORK_TIMEOUT = float(os.environ.get("PANDORA_TIMEOUT", "15"))
+# After a reply has been spoken, wait this long before the music comes back.
+RESUME_GUARD = float(os.environ.get("MUSIC_RESUME_GUARD", "0.7"))
+# A wake word with no reply (or a lost one) holds the music at most this long.
+HOLD_SECONDS = float(os.environ.get("MUSIC_HOLD_SECONDS", "60"))
+STATION_CACHE_SECONDS = 600
+# Tracks to queue ahead: Pandora returns a few per request.
+QUEUE_LOW = 1
+MAX_FAILURES = 3
+CONTENT_TYPES = {".m4a": "audio/mp4", ".mp3": "audio/mpeg"}
+
+
+def log(kind, **fields):
+    print(json.dumps({"kind": kind, **fields}), flush=True)
+
+
+def configured():
+    return bool(USER and PASSWORD) and player.ENABLED
+
+
+def _say_count(number, noun):
+    from .timers import _words
+    return f"{_words(number)} {noun}{'' if number == 1 else 's'}"
+
+
+def _list(items):
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+
+
+# --- Tracks -------------------------------------------------------------------
+
+class Track:
+    """One song or ad from a playlist, downloaded to a file the speaker can fetch."""
+
+    def __init__(self, item, station_name, *, fetch):
+        self.item = item
+        self.station_name = station_name
+        self.is_ad = bool(getattr(item, "is_ad", False))
+        self.title = getattr(item, "song_name", None) or getattr(item, "title", None) or ""
+        self.artist = getattr(item, "artist_name", None) or getattr(item, "company_name", None) or ""
+        self.path = None
+        self.url = None
+        self.content_type = None
+        self.transcoded = False
+        self._fetch = fetch
+        self._lock = threading.Lock()
+
+    def describe(self):
+        if self.is_ad:
+            return "an advertisement"
+        if self.title and self.artist:
+            return f"{self.title} by {self.artist}"
+        return self.title or "an untitled track"
+
+    def prepare(self, *, mp3=False):
+        """Download (once) and make it castable. Returns False if it can't be."""
+        with self._lock:
+            if self.path is not None and (not mp3 or self.transcoded):
+                return True
+            self.discard_locked()
+            try:
+                self.path, self.url, self.content_type = self._fetch(self, mp3=mp3)
+                self.transcoded = mp3
+                if self.is_ad:
+                    self.item.prepare_playback()  # Registers the ad with Pandora.
+                return True
+            except Exception as exc:
+                log("music_track_failed", track=self.describe(), error=str(exc)[-300:])
+                self.discard_locked()
+                return False
+
+    def discard(self):
+        with self._lock:
+            self.discard_locked()
+
+    def discard_locked(self):
+        if self.path is not None:
+            Path(self.path).unlink(missing_ok=True)
+        self.path = self.url = self.content_type = None
+
+
+def _ffmpeg(arguments, timeout=120):
+    result = subprocess.run(["ffmpeg", "-v", "error", "-y", *arguments],
+                            capture_output=True, timeout=timeout, check=False)
+    if result.returncode:
+        raise RuntimeError(result.stderr.decode(errors="replace").strip()[-300:] or "ffmpeg failed")
+
+
+def _codec(path):
+    result = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0",
+                             "-show_entries", "stream=codec_name", "-of", "csv=p=0", str(path)],
+                            capture_output=True, timeout=30, check=False)
+    return result.stdout.decode(errors="replace").strip().lower()
+
+
+def download(url, directory, *, mp3=False, timeout=NETWORK_TIMEOUT):
+    """Fetch a track and store it as .m4a (AAC, copied) or .mp3. Returns the path."""
+    directory = Path(directory)
+    stem = f"music-{uuid.uuid4().hex}"
+    raw = directory / f"{stem}.download"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as reply, raw.open("wb") as out:
+            shutil.copyfileobj(reply, out)
+        codec = _codec(raw)
+        if codec == "mp3" and not mp3:
+            output = directory / f"{stem}.mp3"
+            raw.replace(output)
+        elif codec == "aac" and not mp3:
+            output = directory / f"{stem}.m4a"
+            _ffmpeg(["-i", str(raw), "-vn", "-c:a", "copy", "-movflags", "+faststart",
+                     "-f", "mp4", str(output)])
+        else:
+            output = directory / f"{stem}.mp3"
+            _ffmpeg(["-i", str(raw), "-vn", "-c:a", "libmp3lame", "-b:a", "160k", str(output)])
+        output.chmod(0o644)
+        return output
+    finally:
+        raw.unlink(missing_ok=True)
+
+
+# --- Pandora ----------------------------------------------------------------
+
+class Pandora:
+    """The account: sign-in, stations, playlists and feedback, one call at a time."""
+
+    def __init__(self, factory=None):
+        self._factory = factory or self._build
+        self._client = None
+        self._lock = threading.Lock()
+        self._stations = None
+        self._stations_at = 0.0
+
+    @staticmethod
+    def _build():
+        from pandora.clientbuilder import SettingsDictBuilder
+        client = SettingsDictBuilder(dict(PARTNER)).build()
+        # pydora sets no timeout; a stalled request must not hang a voice turn.
+        session = client.transport._http
+        session.request = functools.partial(session.request, timeout=NETWORK_TIMEOUT)
+        client.login(USER, PASSWORD)
+        return client
+
+    def _call(self, action):
+        with self._lock:
+            if self._client is None:
+                self._client = self._factory()
+                log("pandora_signed_in")
+            return action(self._client)
+
+    def stations(self, *, fresh=False):
+        now = time.monotonic()
+        if fresh or self._stations is None or now - self._stations_at > STATION_CACHE_SECONDS:
+            self._stations = list(self._call(lambda client: client.get_station_list()))
+            self._stations_at = now
+        return self._stations
+
+    def playlist(self, station):
+        if AUDIO == "mp3":
+            from pandora.models.playlist import AdditionalAudioUrl
+            extra = [AdditionalAudioUrl.HTTP_128_MP3]
+        else:
+            extra = None
+        return list(self._call(lambda client: client.get_playlist(station.token, extra)))
+
+    def feedback(self, track, positive):
+        return self._call(lambda _client: track.item.thumbs_up() if positive
+                          else track.item.thumbs_down())
+
+
+def _clean_name(text):
+    name = skills.normalize(text or "")
+    name = re.sub(r"^(?:the|my) ", "", name)
+    return re.sub(r" (?:radio|station|channel)$", "", name).strip()
+
+
+def match_station(spoken, stations):
+    """The station a spoken name means, or None when nothing is close."""
+    want = _clean_name(spoken)
+    if not want:
+        return None
+    best, best_score = None, 0.0
+    for station in stations:
+        if getattr(station, "is_quickmix", False):
+            continue
+        name = _clean_name(station.name)
+        if not name:
+            continue
+        if want == name:
+            return station
+        score = difflib.SequenceMatcher(None, want, name).ratio()
+        # One name inside the other, as whole words ("jazz" in "smooth jazz").
+        if ((len(want) >= 3 and re.search(rf"\b{re.escape(want)}\b", name))
+                or (len(name) >= 3 and re.search(rf"\b{re.escape(name)}\b", want))):
+            score = max(score, 0.85)
+        if score > best_score:
+            best, best_score = station, score
+    return best if best_score >= 0.75 else None
+
+
+def spoken_station(station):
+    return "a shuffle of your stations" if getattr(station, "is_quickmix", False) else station.name
+
+
+# --- Playback on one speaker --------------------------------------------------
+
+class Session:
+    """Music on one speaker. Commands set what should happen; a worker thread
+    makes the speaker do it, one step at a time (step() is what tests drive)."""
+
+    def __init__(self, service, speaker, cast, station):
+        self.service = service
+        self.speaker = speaker
+        self.cast = cast
+        self.station = station
+        self.lock = threading.Lock()
+        self.wakeup = threading.Event()
+        self.desired = "playing"         # playing | paused | stopped
+        self.actions = deque()           # ("next",) or ("station", station)
+        self.queue = deque()
+        self.current = None
+        self.position = 0.0
+        self.loaded = False              # our track is the speaker's media
+        self.commanded = None            # (what we last told the speaker, when)
+        self.loading_at = None           # when we last loaded a track on the speaker
+        self.paused_on_speaker_at = None
+        self.hold_since = None           # a voice turn holds the music
+        self.release_at = None
+        self.failures = 0
+        self.thread = None
+
+    # Commands, from voice turns: quick, no network or Cast traffic.
+    def _set(self, **changes):
+        with self.lock:
+            for key, value in changes.items():
+                setattr(self, key, value)
+        self.wakeup.set()
+
+    def play_station(self, station):
+        with self.lock:
+            self.actions.append(("station", station))
+            self.desired = "playing"
+        self.wakeup.set()
+
+    def next(self):
+        with self.lock:
+            self.actions.append(("next",))
+            if self.desired == "paused":
+                self.desired = "playing"
+        self.wakeup.set()
+
+    def pause(self):
+        self._set(desired="paused")
+
+    def resume(self):
+        self._set(desired="playing")
+
+    def stop(self):
+        self._set(desired="stopped")
+
+    def hold(self, now):
+        with self.lock:
+            self.hold_since, self.release_at = now, None
+            # The speaker may pause on its own wake word a moment before we
+            # hear about the turn; that pause was not the user's.
+            if (self.desired == "paused" and self.paused_on_speaker_at is not None
+                    and now - self.paused_on_speaker_at < 5):
+                self.desired = "playing"
+        self.wakeup.set()
+
+    def release(self, at):
+        with self.lock:
+            if self.hold_since is not None:
+                self.release_at = at if self.release_at is None else min(self.release_at, at)
+        self.wakeup.set()
+
+    def held(self, now):
+        with self.lock:
+            if self.hold_since is None:
+                return False
+            if now - self.hold_since > HOLD_SECONDS or (self.release_at is not None
+                                                         and now >= self.release_at):
+                self.hold_since = self.release_at = None
+                return False
+            return True
+
+    def describe(self):
+        with self.lock:
+            current, desired = self.current, self.desired
+        if current is None:
+            return f"Starting {spoken_station(self.station)}."
+        prefix = "Paused: " if desired == "paused" else "This is "
+        if current.is_ad:
+            return f"{prefix}an advertisement."
+        return f"{prefix}{current.describe()}, on {spoken_station(self.station)}."
+
+    # The worker.
+    def start(self):
+        self.thread = threading.Thread(target=self._run, name="music", daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        errors = 0
+        try:
+            while True:
+                try:
+                    if not self.step(time.monotonic()):
+                        return
+                    errors = 0
+                except Exception as exc:
+                    errors += 1
+                    log("music_error", speaker=self.speaker or "default", error=str(exc)[-300:])
+                    if errors >= 10:
+                        return
+                    time.sleep(1)
+                self.wakeup.wait(.25)
+                self.wakeup.clear()
+        finally:
+            if self.failures >= MAX_FAILURES:
+                log("music_gave_up", speaker=self.speaker or "default", station=self.station.name)
+            self._halt()
+            self.service.ended(self)
+
+    def step(self, now):
+        """One look at the speaker and one action. False when the session is over."""
+        with self.lock:
+            desired = self.desired
+            action = self.actions.popleft() if self.actions else None
+        if desired == "stopped" or self.failures >= MAX_FAILURES:
+            return False
+        if action is not None:
+            if action[0] == "station":
+                self.station = action[1]
+                self._clear_queue()
+            self._advance(stop_media=True)
+            return True
+        if self.current is None:
+            self._advance()
+            return True
+        sound = desired == "playing" and not self.held(now)
+        status = self.cast.media_status() or {}
+        if status.get("content_id") != self.current.url:
+            if self.loading_at is not None and now - self.loading_at < 8:
+                return True  # Just loaded; the speaker hasn't reported it yet.
+            busy = status.get("content_id") and status.get("state") in {"PLAYING", "BUFFERING", "PAUSED"}
+            if busy and self.loaded:
+                log("music_interrupted", speaker=self.speaker or "default")
+            self.loaded = False
+            if sound and not busy:
+                self.cast.media_load(self.current.url, self.current.content_type,
+                                     position=self.position, title=self.current.title,
+                                     artist=self.current.artist)
+                self.loaded = True
+                self.loading_at = now
+                self.commanded = ("play", now)
+            return True
+        self.loaded = True
+        self.loading_at = None
+        state = status.get("state")
+        position = status.get("position") or 0.0
+        told = self.commanded[0] if self.commanded else None
+        settled = self.commanded is None or now - self.commanded[1] >= 3
+        if state in {"PLAYING", "BUFFERING"}:
+            if position:
+                self.position = position
+            if not sound:
+                if told != "pause":
+                    self.cast.media_pause()
+                    self.commanded = ("pause", now)
+                elif settled and desired == "paused":
+                    self._set(desired="playing")  # Played from the speaker itself.
+                elif settled:
+                    self.commanded = None  # Our pause was lost; send it again.
+        elif state == "PAUSED":
+            if position:
+                self.position = position
+            if sound:
+                if told != "play":
+                    self.cast.media_play()
+                    self.commanded = ("play", now)
+                elif settled:
+                    with self.lock:  # Paused on the speaker itself.
+                        self.desired = "paused"
+                        self.paused_on_speaker_at = now
+                    self.commanded = ("pause", now)  # It is paused; resuming means play.
+                    log("music_paused_on_speaker", speaker=self.speaker or "default")
+        elif state == "IDLE":
+            reason = status.get("idle_reason")
+            if reason == "ERROR":
+                log("music_playback_error", track=self.current.describe())
+                if not self.current.transcoded and self.current.prepare(mp3=True):
+                    self.loaded = False  # Retry it once as MP3.
+                    return True
+                self.failures += 1
+                self._advance()
+            elif reason == "FINISHED" or reason is None and self.position > 0:
+                self.failures = 0
+                self._advance()
+            else:  # Cancelled or interrupted by another sender: load it again.
+                self.loaded = False
+        return True
+
+    def _clear_queue(self):
+        with self.lock:
+            queued, self.queue = list(self.queue), deque()
+        for track in queued:
+            track.discard()
+
+    def _advance(self, *, stop_media=False):
+        if stop_media and self.loaded:
+            self.cast.media_stop()
+        old, self.current = self.current, None
+        self.loaded = False
+        self.loading_at = None
+        self.position = 0.0
+        self.commanded = None
+        if old is not None:
+            old.discard()
+        for _ in range(MAX_FAILURES):
+            track = self._take()
+            if track is None:
+                break
+            if track.prepare():
+                self.current = track
+                log("music_track", speaker=self.speaker or "default", station=self.station.name,
+                    track=track.describe())
+                threading.Thread(target=self._prefetch, name="music-prefetch", daemon=True).start()
+                return
+        self.failures += 1
+
+    def _take(self):
+        with self.lock:
+            if self.queue:
+                return self.queue.popleft()
+        self._fill()
+        with self.lock:
+            return self.queue.popleft() if self.queue else None
+
+    def _fill(self):
+        tracks = self.service.playlist(self.station)
+        with self.lock:
+            self.queue.extend(tracks)
+
+    def _prefetch(self):
+        try:
+            with self.lock:
+                low = len(self.queue) <= QUEUE_LOW
+            if low:
+                self._fill()
+            with self.lock:
+                upcoming = self.queue[0] if self.queue else None
+            if upcoming is not None:
+                upcoming.prepare()
+        except Exception as exc:
+            log("music_prefetch_failed", error=str(exc)[-300:])
+
+    def _halt(self):
+        try:
+            if self.loaded:
+                self.cast.media_stop()
+        except Exception:
+            pass
+        if self.current is not None:
+            self.current.discard()
+            self.current = None
+        self._clear_queue()
+
+
+# --- All speakers -------------------------------------------------------------
+
+class Music:
+    def __init__(self, pandora=None, *, cast_for=None, autostart=True):
+        self.pandora = pandora or Pandora()
+        self.cast_for = cast_for or player.player_for
+        self.autostart = autostart
+        self.lock = threading.Lock()
+        self.sessions = {}      # player -> Session
+        self.turns = {}         # task id -> (speaker, reply seconds)
+        self.directory = None
+        self.url_for = None
+        self.state_path = None
+        self.last = {}          # speaker key -> station token
+        self.clock = time.monotonic
+
+    def start(self, data_dir, audio_dir, url_for):
+        self.directory = Path(audio_dir)
+        self.url_for = url_for
+        self.state_path = Path(data_dir) / "music.json"
+        for stale in self.directory.glob("music-*"):
+            stale.unlink(missing_ok=True)
+        try:
+            self.last = dict(json.loads(self.state_path.read_text()).get("last", {}))
+        except (OSError, ValueError, AttributeError):
+            self.last = {}
+
+    def fetch(self, track, *, mp3=False):
+        """Download a track for casting: (path, url, content type)."""
+        urls = getattr(track.item, "additional_audio_urls", None) or {}
+        source = next(iter(urls.values()), None) if AUDIO == "mp3" else None
+        path = download(source or track.item.audio_url, self.directory, mp3=mp3)
+        return path, self.url_for(path), CONTENT_TYPES[path.suffix]
+
+    def playlist(self, station):
+        return [Track(item, station.name, fetch=self.fetch) for item in self.pandora.playlist(station)
+                if getattr(item, "audio_url", None)]
+
+    # Sessions
+    def session(self, speaker=None):
+        with self.lock:
+            session = self.sessions.get(self.cast_for(speaker))
+            return session if session is not None and session.desired != "stopped" else None
+
+    def active(self, speaker=None):
+        return self.session(speaker) is not None
+
+    def play(self, speaker, station):
+        cast = self.cast_for(speaker)
+        with self.lock:
+            session = self.sessions.get(cast)
+            if session is None or session.desired == "stopped":
+                session = Session(self, speaker, cast, station)
+                self.sessions[cast] = session
+                fresh = True
+            else:
+                fresh = False
+        if fresh:
+            if self.autostart:
+                session.start()
+        else:
+            session.play_station(station)
+        self._remember(speaker, station)
+        log("music_play", speaker=speaker or "default", station=station.name)
+        return session
+
+    def ended(self, session):
+        with self.lock:
+            if self.sessions.get(session.cast) is session:
+                del self.sessions[session.cast]
+        log("music_ended", speaker=session.speaker or "default")
+
+    def last_station(self, speaker):
+        token = self.last.get(speaker or "default")
+        stations = self.pandora.stations()
+        found = next((station for station in stations if station.token == token), None)
+        return found or next((s for s in stations if getattr(s, "is_quickmix", False)), None) \
+            or (stations[0] if stations else None)
+
+    def _remember(self, speaker, station):
+        self.last[speaker or "default"] = station.token
+        if self.state_path is None:
+            return
+        try:
+            temporary = self.state_path.with_suffix(".tmp")
+            temporary.write_text(json.dumps({"last": self.last}))
+            temporary.replace(self.state_path)
+        except OSError:
+            pass
+
+    # Voice turns share the speaker with the music.
+    def _for(self, speaker):
+        with self.lock:
+            sessions = list(self.sessions.values())
+        if speaker is None:
+            return sessions
+        cast = self.cast_for(speaker)
+        return [session for session in sessions if session.cast is cast]
+
+    def on_wake(self, speaker=None):
+        """The wake word was heard: quiet the music while the user speaks."""
+        now = self.clock()
+        for session in self._for(speaker):
+            session.hold(now)
+
+    def on_reply(self, task_id, speaker, seconds):
+        """The reply to a voice turn is ready; it is seconds long."""
+        if task_id:
+            with self.lock:
+                self.turns[task_id] = (speaker, float(seconds or 0))
+                while len(self.turns) > 50:
+                    self.turns.pop(next(iter(self.turns)))
+
+    def on_delivered(self, task_id):
+        """The speaker has the reply (or there was none): resume after it."""
+        with self.lock:
+            turn = self.turns.pop(task_id, None) if task_id else None
+        speaker, seconds = turn if turn else (None, 0.0)
+        at = self.clock() + seconds + RESUME_GUARD
+        for session in self._for(speaker):
+            session.release(at)
+
+
+MUSIC = Music()
+
+
+def start(data_dir, audio_dir, url_for):
+    MUSIC.start(data_dir, audio_dir, url_for)
+
+
+# --- Voice commands -------------------------------------------------------------
+
+NOT_SET_UP = "Music isn't set up: there's no Pandora login in the settings."
+NOTHING = "There's no music playing."
+_ON = r"(?: on pandora| from pandora)?"
+
+
+def _speaker():
+    return skills.current_speaker()
+
+
+def _pandora_failed(exc):
+    log("pandora_failed", error=f"{type(exc).__name__}: {exc}"[-300:])
+    name = type(exc).__name__
+    if "Login" in name:
+        return "Pandora didn't accept the login. Check the username and password in the settings."
+    return "I couldn't reach Pandora just now."
+
+
+def _start(station):
+    MUSIC.play(_speaker(), station)
+    if getattr(station, "is_quickmix", False):
+        return "Shuffling your stations."
+    return f"Playing {station.name}."
+
+
+@skills.skill("music_stop",
+              r"(?:stop|end|turn off|shut off|kill|cancel)(?: the| my)? "
+              r"(?:music|pandora|radio|song|playback|stream)"
+              r"|stop playing(?: music| pandora| the music)?")
+def _stop(match, text):
+    session = MUSIC.session(_speaker())
+    if session is None:
+        return NOTHING
+    session.stop()
+    return "Okay."
+
+
+@skills.skill("music_stop_plain",
+              r"stop|stop it|stop that|turn it off|shut up|be quiet|quiet|enough|that's enough",
+              before=("timer_stop", "timer_duration_answer"))
+def _stop_plain(match, text):
+    """Plain "stop" means the music, unless an alarm is ringing or just was."""
+    from .timers import TIMERS
+    session = MUSIC.session(_speaker())
+    if session is None or TIMERS.ringing() or TIMERS.just_silenced():
+        return None  # Let the timer skill have it.
+    session.stop()
+    return "Okay."
+
+
+@skills.skill("music_pause",
+              r"pause(?: the| my)?(?: music| song| pandora| radio| it| this| playback)?")
+def _pause(match, text):
+    session = MUSIC.session(_speaker())
+    if session is None:
+        return NOTHING
+    session.pause()
+    return "Paused."
+
+
+@skills.skill("music_resume",
+              r"(?:resume|unpause|continue|keep playing|play again|start again)"
+              r"(?: the| my)?(?: music| song| pandora| radio| playing| playback)?"
+              r"|(?:play|start)(?: the)? music again")
+def _resume(match, text):
+    session = MUSIC.session(_speaker())
+    if session is not None:
+        session.resume()
+        return "Resuming."
+    # Without music, a bare "continue" is probably meant for the assistant.
+    spoken = skills.normalize(text)
+    if not configured() or not re.search(r"\b(?:music|pandora|radio|song|resume|unpause)\b", spoken):
+        return None
+    try:
+        station = MUSIC.last_station(_speaker())
+    except Exception as exc:
+        return _pandora_failed(exc)
+    return _start(station) if station else None
+
+
+@skills.skill("music_next",
+              r"(?:next|skip)(?: this| the| that)?(?: song| track| one| it)?"
+              r"|(?:play )?(?:the )?next (?:song|track)|skip ahead")
+def _next(match, text):
+    session = MUSIC.session(_speaker())
+    if session is None:
+        return NOTHING
+    session.next()
+    return "Skipping."
+
+
+def _feedback(positive):
+    session = MUSIC.session(_speaker())
+    if session is None:
+        return None  # "I like it" is just conversation without music.
+    track = session.current
+    if track is None or track.is_ad:
+        return "There's no song to rate right now."
+    try:
+        MUSIC.pandora.feedback(track, positive)
+    except Exception as exc:
+        return _pandora_failed(exc)
+    if positive:
+        return "Okay, I'll play more like this."
+    session.next()
+    return "Okay, I won't play that again."
+
+
+@skills.skill("music_like",
+              r"thumbs up|(?:i )?(?:like|love) (?:this|that|it)(?: song| track)?"
+              r"|(?:give )?(?:this|that|it)(?: song| track)? (?:a )?thumbs up")
+def _like(match, text):
+    return _feedback(True)
+
+
+@skills.skill("music_dislike",
+              r"thumbs down|(?:i )?(?:don't|do not|hate|dislike)(?: like)? (?:this|that|it)(?: song| track)?"
+              r"|(?:give )?(?:this|that|it)(?: song| track)? (?:a )?thumbs down"
+              r"|(?:don't|never) play (?:this|that)(?: song)? again")
+def _dislike(match, text):
+    return _feedback(False)
+
+
+@skills.skill("music_query",
+              r"what(?:'s| is) (?:this|that|playing|this song|that song|the song)(?: called| now)?"
+              r"|what(?:'s| is) the name of (?:this|that) song"
+              r"|what song is (?:this|that|playing)"
+              r"|who (?:sings|sang|is singing|is this|performs) (?:this|that)(?: song)?"
+              r"|what am i listening to|what station is (?:this|playing)"
+              r"|name (?:this|that) (?:song|tune)", log=False)
+def _query(match, text):
+    session = MUSIC.session(_speaker())
+    return session.describe() if session is not None else None
+
+
+@skills.skill("music_stations",
+              r"(?:list|read|tell me|name)(?: me)?(?: my| the| all)?(?: my)?(?: pandora)? stations"
+              r"|what(?: pandora)? stations (?:do i have|are there|can i play|have i got)"
+              r"|what are my(?: pandora)? stations", log=False)
+def _stations(match, text):
+    if not configured():
+        return NOT_SET_UP
+    try:
+        stations = [s for s in MUSIC.pandora.stations(fresh=True) if not getattr(s, "is_quickmix", False)]
+    except Exception as exc:
+        return _pandora_failed(exc)
+    if not stations:
+        return "You don't have any Pandora stations yet."
+    names = [station.name for station in stations]
+    spoken = names[:15]
+    rest = len(names) - len(spoken)
+    reply = f"You have {_say_count(len(names), 'station')}: {_list(spoken)}."
+    return reply + (f" And {_say_count(rest, 'more')}." if rest else "")
+
+
+@skills.skill("music_shuffle",
+              r"shuffle(?: all)?(?: of)?(?: my)?(?: pandora)?(?: stations| music)?"
+              r"|play (?:a )?(?:shuffle|quick ?mix)(?: of my stations)?")
+def _shuffle(match, text):
+    if not configured():
+        return NOT_SET_UP
+    try:
+        stations = MUSIC.pandora.stations()
+    except Exception as exc:
+        return _pandora_failed(exc)
+    mix = next((s for s in stations if getattr(s, "is_quickmix", False)), None)
+    return _start(mix) if mix else "Pandora didn't offer a shuffle of your stations."
+
+
+@skills.skill("music_play",
+              r"(?:play|start|put on|turn on)(?: some| my| the)? (?:music|pandora|radio|tunes)" + _ON
+              + r"|pandora|(?:open|start|play) pandora")
+def _play_any(match, text):
+    if not configured():
+        return NOT_SET_UP
+    session = MUSIC.session(_speaker())
+    if session is not None:
+        session.resume()
+        return f"Playing {spoken_station(session.station)}."
+    try:
+        station = MUSIC.last_station(_speaker())
+    except Exception as exc:
+        return _pandora_failed(exc)
+    return _start(station) if station else "You don't have any Pandora stations yet."
+
+
+@skills.skill("music_station",
+              r"(?:play|start|put on|switch to|change to|change the station to|listen to)"
+              r"(?: my| the)? (?P<name>.+?)" + _ON)
+def _play_station(match, text):
+    if not configured():
+        return None  # "play a game" is for the assistant.
+    try:
+        station = match_station(match.group("name"), MUSIC.pandora.stations())
+    except Exception as exc:
+        return _pandora_failed(exc)
+    return _start(station) if station else None

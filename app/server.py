@@ -26,7 +26,7 @@ from .omnivoice_tts import MODEL as OMNIVOICE_MODEL_NAME
 from .player import PLAYER, player_for
 from . import processor
 from .processor import history_state, remember_speaker, reset_history, respond, streaming_enabled
-from . import clock, commands, help_topics, skills, timers, volume  # noqa: F401  (they register skills)
+from . import clock, commands, help_topics, music, skills, timers, volume  # noqa: F401  (they register skills)
 from .reply_stream import ReplyStreams
 from .omnivoice_stream import NativeStreamError, stream_lines
 from .tasks import TASKS, TaskCancelled
@@ -851,6 +851,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/task/cancel":
                 if not task_id:
                     raise ValueError("task_id is required")
+                music.MUSIC.on_delivered(task_id)
                 # Remember cancellation even if the S3 worker is still waiting
                 # for its model lock and has not sent /task/start yet.
                 if not TASKS.exists(task_id):
@@ -876,6 +877,8 @@ class Handler(BaseHTTPRequestHandler):
                 error = meta.pop("error", None)
                 timing = {key: meta[key] for key in ("endpoint_to_native_ms", "speech_to_native_ms")
                           if key in meta}
+                # The speaker is playing the reply now; music resumes after it.
+                music.MUSIC.on_delivered(task_id)
                 if STREAMS.deliver(task_id, meta.get("bytes", 0), error, **timing):
                     self._json(200, {"task_id": task_id, "streaming": True})
                     return
@@ -901,6 +904,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, {"input": text, "response": response, "task_id": task_id})
                 return
             if path == "/timers/stop":
+                # Called on the wake word: quiet alarms and music so the
+                # question can be heard.
+                music.MUSIC.on_wake(str(data.get("speaker") or "").strip() or None)
                 self._json(200, {"silenced": timers.TIMERS.silence()})
                 return
             if path == "/announce":
@@ -927,8 +933,11 @@ class Handler(BaseHTTPRequestHandler):
                 task_id = _ensure_task(task_id, source="http")
                 text = str(data.get("text", "")).strip()
                 lang = str(data.get("lang", "auto")).lower()
-                remember_speaker(task_id, str(data.get("speaker") or "").strip() or None)
-                if _streams_native_reply(acknowledged=data.get("native_ack") is True):
+                speaker = str(data.get("speaker") or "").strip() or None
+                remember_speaker(task_id, speaker)
+                # Streamed sentences go out over Cast, which would replace music.
+                if (_streams_native_reply(acknowledged=data.get("native_ack") is True)
+                        and not music.MUSIC.active(speaker)):
                     stage = "process"
                     self._json(200, STREAMS.start(task_id, text, lang))
                     return
@@ -940,6 +949,7 @@ class Handler(BaseHTTPRequestHandler):
                 stage = "tts"
                 TASKS.start(task_id, stage, text=reply, lang=lang)
                 audio = synthesize(reply, lang, task_id)
+                music.MUSIC.on_reply(task_id, speaker, _audio_duration(audio, task_id))
                 result = {"input": text, "response": reply, "lang": lang, **tts_urls(audio), "task_id": task_id}
                 if OUTPUT_MODE == "native":
                     result["audio_ogg_path"] = str(transcode_ogg(audio, task_id))
@@ -1018,6 +1028,7 @@ def main():
     timers.start(DATA_DIR / "timers.json",
                  synthesize=lambda text, task_id: synthesize(text, "en", task_id),
                  url_for=lambda path: tts_urls(path)["audio_url"])
+    music.start(DATA_DIR, TTS_DIR, url_for=lambda path: tts_urls(path)["audio_url"])
     skills.load_modules()
     print(f"voice commands: {', '.join(skills.names())}", flush=True)
     if TTS_BACKEND == "silero_pocket":

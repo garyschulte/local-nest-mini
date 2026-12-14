@@ -189,17 +189,19 @@ def remember_speaker(flow_id, writer):
     return speaker
 
 
-def _silence_alarms(flow_id):
+def _silence_alarms(flow_id, speaker=None):
     """A voice turn has started: stop any ringing timer alarm.
 
     The endpointer decides the user has finished by listening for quiet, so a
     beeping alarm keeps the turn open until S3_MAX_UTTERANCE and buries the
     words in noise. Silencing on the wake word, as commercial speakers do, lets
-    the following "stop" (or any other request) be heard cleanly.
+    the following "stop" (or any other request) be heard cleanly. Music on
+    that speaker pauses for the same reason, until the reply has been spoken.
     """
     try:
         # Short timeout: this is a courtesy, and must not tie up a thread.
-        result = _assistant("/timers/stop", b"{}", "application/json", timeout=2)
+        body = json.dumps({"speaker": speaker} if speaker else {}).encode()
+        result = _assistant("/timers/stop", body, "application/json", timeout=2)
     except Exception as exc:  # Never let this affect the voice turn itself.
         log("alarm_silence_failed", flow=flow_id, error=str(exc)[-200:])
         return
@@ -477,7 +479,8 @@ class Server:
                                 # First microphone audio of a voice turn (not a
                                 # settings stream): quiet any alarm right away.
                                 asyncio.get_running_loop().run_in_executor(
-                                    None, _silence_alarms, state.flow_id)
+                                    None, _silence_alarms, state.flow_id,
+                                    speaker_for_peer(writer.get_extra_info("peername")))
                         if not state.recognition_initialized:
                             for fields in frames:
                                 if (1, 2, b"assistant") in fields:

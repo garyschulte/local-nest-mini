@@ -8,6 +8,7 @@ outside this package can add its own with help_topics.add(...).
 write a poem" still reaches it.
 """
 
+import os
 import re
 
 from . import skills
@@ -81,6 +82,17 @@ add("forget", "forgetting everything",
     aliases=("forgetting", "forget everything", "forgetting everything", "reset", "resetting",
              "clear", "clearing", "wipe", "start over", "starting over", "new conversation"),
     listed=False)
+
+add("music", "music from Pandora",
+    "Say play Pandora for your last station, or play and a station's name, like play jazz radio. "
+    "Say shuffle my stations to mix them all. "
+    "While it plays, say next, pause, resume, or stop the music. "
+    "Ask what's playing to hear the song. "
+    "Say thumbs up or thumbs down: thumbs down also skips the song. "
+    "Ask what stations do I have to hear them. "
+    "The music pauses while you talk to me and comes back after my answer.",
+    aliases=("pandora", "radio", "songs", "song", "stations", "playing music", "music commands"),
+    listed=bool(os.environ.get("PANDORA_USER", "").strip()))
 
 
 def _questions():

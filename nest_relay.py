@@ -252,9 +252,10 @@ class NestRelay:
         if path_only.startswith('/tts/'):
             name = Path(path_only).name
             audio = TTS / name
-            if audio.is_file() and audio.suffix.lower() in ('.wav', '.mp3', '.ogg'):
+            if audio.is_file() and audio.suffix.lower() in ('.wav', '.mp3', '.ogg', '.m4a'):
                 data = audio.read_bytes()
-                ctype = {'.wav': 'audio/wav', '.mp3': 'audio/mpeg', '.ogg': 'audio/ogg'}[audio.suffix.lower()]
+                ctype = {'.wav': 'audio/wav', '.mp3': 'audio/mpeg', '.ogg': 'audio/ogg',
+                         '.m4a': 'audio/mp4'}[audio.suffix.lower()]
                 headers = {'content-type': ctype, 'accept-ranges': 'bytes', 'cache-control': 'no-store',
                            'access-control-allow-origin': '*'}
                 status, body = 200, data

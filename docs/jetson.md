@@ -704,6 +704,68 @@ told so, rather than the request falling through to the model.
 like that usually means the start of the command was lost after the wake word.
 "Volume" may come anywhere in the sentence ("I want the volume at 40 percent").
 
+### Music (Pandora)
+
+The assistant plays your Pandora stations on the speakers. It is the Pandora
+client itself: it signs in, downloads each track and casts it to the speaker
+that asked, through the same Cast player alarms use. The speakers never talk
+to Pandora (they are blocked from the internet anyway); only the Jetson does.
+
+Add your login to `.env`, then recreate the assistant:
+
+```sh
+PANDORA_USER=you@example.com
+PANDORA_PASSWORD=your-pandora-password
+```
+
+```sh
+docker compose -f compose.jetson.yml up -d --force-recreate nest-assistant
+```
+
+It needs `PLAYER_ENABLED=1` and the Cast setup above. The image must include
+`pydora` (in `requirements.txt`), so rebuild it once after pulling this change.
+
+| Say | Does |
+| --- | --- |
+| "play Pandora" / "play some music" | the last station played on that speaker; the first time, a shuffle of all your stations |
+| "play jazz radio" / "switch to Miles Davis" / "put on today's hits" | one of your stations, matched loosely by name |
+| "shuffle my stations" | Pandora's shuffle of all of them |
+| "next" / "skip this song" | the next track |
+| "pause" / "resume" | pause and continue |
+| "stop the music" / "stop" | end it ("stop" alone means the music unless an alarm is ringing) |
+| "what's playing" / "what song is this" / "who sings this" | the song, artist and station |
+| "thumbs up" / "I like this song" | rate it up |
+| "thumbs down" / "I don't like this song" | rate it down; Pandora won't play it on that station again, and it skips |
+| "what stations do I have" | list them |
+
+**Sharing the speaker.** The wake word pauses the music, the same way it
+silences an alarm, so the question can be heard. It resumes once the reply
+has been spoken (`MUSIC_RESUME_GUARD`, default 0.7 s after it), or after
+`MUSIC_HOLD_SECONDS` (60) if no reply arrives. While music is playing, replies
+to that speaker are not streamed sentence by sentence (later sentences would
+go out over Cast and replace the music), so long answers take longer to begin.
+An alarm or announcement takes the speaker over; the song resumes where it
+was when it ends. Pausing with the speaker's own touch control is respected.
+
+**Audio.** Tracks are Pandora's 64 kbit/s AAC, copied into `.m4a` without
+re-encoding. A Pandora subscriber can set `PANDORA_AUDIO=mp3` for the 128
+kbit/s MP3. A track the speaker refuses is retried once converted to MP3, and
+skipped after that. Tracks live in `data/tts/music-*` only while queued or
+playing. Free accounts get Pandora's audio ads and its skip limits.
+
+**What it relies on.** Pandora has no public API for this. It uses the
+unofficial partner API that the open-source clients pianobar and pydora use,
+with the Android app keys published for them (overridable with
+`PANDORA_PARTNER_USER`, `PANDORA_PARTNER_PASSWORD`, `PANDORA_DEVICE`,
+`PANDORA_DECRYPTION_KEY`, `PANDORA_ENCRYPTION_KEY`). That is against Pandora's
+terms of use, and it can stop working when Pandora changes something. Pandora
+only works from a US connection.
+
+**Logs.** `docker compose -f compose.jetson.yml logs -f nest-assistant | grep -E 'music|pandora'`
+shows `pandora_signed_in`, `music_play`, `music_track` per song,
+`music_interrupted` when an alarm takes over, and `pandora_failed` with the
+reason when Pandora refuses or can't be reached.
+
 ### Time and date
 
 | Say | Answer |
@@ -811,6 +873,7 @@ with <topic>" gives the phrases for one topic and what they do.
 | volume | sound, mute |
 | the time and date | time, date, clock |
 | your command history | command history, recent commands, my commands |
+| music from Pandora (listed once `PANDORA_USER` is set) | pandora, radio, songs, stations |
 | the conversation memory | memory, conversation, context, history, compact, summary |
 | forgetting everything (not listed in the overview) | forget, reset, clear, wipe, start over, new conversation |
 | asking questions | the assistant, questions, voices |
