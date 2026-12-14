@@ -381,6 +381,12 @@ class CommandTests(Harness):
         session = self.music.session()
         self.step(session)
         self.assertEqual(self.say("what's playing"), "This is Song 1 by Band, on Jazz Radio.")
+        for question in ("what is playing currently", "what's currently playing", "what's playing now",
+                         "what song is this", "what song is playing right now", "who sings this",
+                         "what are you playing", "what am I listening to", "what station is this",
+                         "what is the current song"):
+            with self.subTest(question=question):
+                self.assertEqual(self.say(question), "This is Song 1 by Band, on Jazz Radio.")
         self.assertEqual(self.say("thumbs up"), "Okay, I'll play more like this.")
         self.assertEqual(self.say("I don't like this song"), "Okay, I won't play that again.")
         self.assertEqual(self.pandora.feedback_given, [("Song 1", True), ("Song 1", False)])

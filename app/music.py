@@ -854,13 +854,20 @@ def _dislike(match, text):
     return _feedback(False)
 
 
+_NOW = r"(?: (?:now|right now|currently|at the moment|on))?"
+
+
 @skills.skill("music_query",
-              r"what(?:'s| is) (?:this|that|playing|this song|that song|the song)(?: called| now)?"
-              r"|what(?:'s| is) the name of (?:this|that) song"
-              r"|what song is (?:this|that|playing)"
-              r"|who (?:sings|sang|is singing|is this|performs) (?:this|that)(?: song)?"
-              r"|what am i listening to|what station is (?:this|playing)"
-              r"|name (?:this|that) (?:song|tune)", log=False)
+              r"what(?:'s| is)(?: currently| now)? (?:this|that|playing|this song|that song|the song"
+              r"|the current song|this track)(?: called)?" + _NOW
+              + r"|what(?:'s| is) the name of (?:this|that|the current) song"
+              r"|what song is (?:this|that|playing)" + _NOW
+              + r"|what song(?: is| are you)(?: currently)? playing" + _NOW
+              + r"|who (?:sings|sang|is singing|is this|performs) (?:this|that)(?: song)?"
+              r"|what am i listening to" + _NOW
+              + r"|what station is (?:this|playing)" + _NOW
+              + r"|what are you playing" + _NOW
+              + r"|name (?:this|that) (?:song|tune)", log=False)
 def _query(match, text):
     session = MUSIC.session(_speaker())
     return session.describe() if session is not None else None
