@@ -24,7 +24,7 @@ class InstallTests(unittest.TestCase):
         self.repo.mkdir()
         for name in ("run.sh", "start-proxy.sh", "config.env.example", "requirements.txt",
                      "host/setup-host.sh", "host/service-run.sh", "host/render-service.py",
-                     "host/link-omnivoice.py", "host/local-nest-mini.service",
+                     "host/local-nest-mini.service",
                      "host/helper-run.sh", "host/local-nest-network.service",
                      "host/render-network-service.py"):
             target = self.repo / name
@@ -183,21 +183,6 @@ fi
                                   env=dict(os.environ, CALLS=str(calls)))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("-m pip install -r requirements.txt", calls.read_text())
-
-    def test_omnivoice_source_link_survives_another_move(self):
-        python, site = self.make_env("models/omnivoice-env")
-        source = self.repo / "models/omnivoice-src/omnivoice"
-        source.mkdir(parents=True)
-        (source / "__init__.py").write_text("VALUE = 42\n")
-        link = site / "omnivoice-source.pth"
-        link.write_text("/nonexistent/old/checkout/models/omnivoice-src\n")
-        linked = self.run_command(str(python), "-I", str(self.repo / "host/link-omnivoice.py"))
-        self.assertEqual(linked.returncode, 0, linked.stderr)
-        self.assertFalse(Path(link.read_text().strip()).is_absolute())
-        self.move()
-        imported = self.run_command(str(self.repo / "models/omnivoice-env/bin/python"),
-                                    "-I", "-c", "from omnivoice import VALUE; assert VALUE == 42")
-        self.assertEqual(imported.returncode, 0, imported.stderr)
 
     def supervise_fixture(self, child_command, stop_signal=None, stop_child=False):
         # Exercise the actual supervisor/cleanup blocks with private fixture

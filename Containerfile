@@ -81,15 +81,3 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=whisper-vulkan-build /src/build/bin/whisper-cli /usr/local/bin/whisper-vulkan
 ENV WHISPER_GPU_BIN=/usr/local/bin/whisper-vulkan
-
-# Optional legacy backend. The normal build stops at the runtime target.
-FROM runtime AS omnivoice
-RUN python -m venv /opt/omnivoice \
- && /opt/omnivoice/bin/pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu \
-      'torch==2.11.0+cpu' 'torchaudio==2.11.0+cpu' \
- && /opt/omnivoice/bin/pip install --no-cache-dir 'transformers==5.20.2' accelerate numpy soundfile librosa pydub \
- && git init /opt/omnivoice-src \
- && git -C /opt/omnivoice-src remote add origin https://github.com/k2-fsa/OmniVoice.git \
- && git -C /opt/omnivoice-src fetch --depth 1 origin 08be0b4ccbac3e13e374e86fbfead4b4cac343e2 \
- && git -C /opt/omnivoice-src checkout --detach FETCH_HEAD \
- && /opt/omnivoice/bin/python -c 'import site; from pathlib import Path; (Path(site.getsitepackages()[0]) / "omnivoice-source.pth").write_text("/opt/omnivoice-src\n")'

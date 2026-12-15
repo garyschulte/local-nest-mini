@@ -66,17 +66,11 @@ WORKDIR /app
 
 COPY requirements.txt /app/requirements.txt
 RUN /opt/venv/bin/pip install --no-cache-dir -r /app/requirements.txt
-# torch==2.11.0+cpu is published for aarch64, so the shared pin works here.
+# Piper speech runs in its own environment (onnxruntime, no torch).
 COPY requirements-fast-tts.txt /app/requirements-fast-tts.txt
-RUN /opt/fast-tts/bin/pip install --no-cache-dir -r /app/requirements-fast-tts.txt
-# On aarch64 with glibc 2.31, sentencepiece's bundled libgomp fails to load
-# late ("cannot allocate memory in static TLS block"). Preloading it fixes
-# that; the worker still sets its own torch thread count.
-RUN gomp=$(ls /opt/fast-tts/lib/python3.12/site-packages/sentencepiece.libs/libgomp-*.so*) \
- && printf '#!/bin/sh\nLD_PRELOAD="%s${LD_PRELOAD:+:$LD_PRELOAD}" exec /opt/fast-tts/bin/python "$@"\n' "$gomp" \
-      > /usr/local/bin/fast-tts-python \
- && chmod 0755 /usr/local/bin/fast-tts-python \
- && /usr/local/bin/fast-tts-python -I -c "import torch, pocket_tts, sentencepiece"
+RUN /opt/fast-tts/bin/pip install --no-cache-dir -r /app/requirements-fast-tts.txt \
+ && ln -s /opt/fast-tts/bin/python /usr/local/bin/fast-tts-python \
+ && /usr/local/bin/fast-tts-python -I -c "import numpy, soundfile, piper"
 ENV FAST_TTS_PYTHON=/usr/local/bin/fast-tts-python
 
 COPY --from=whisper-build /src/build-cpu/bin/whisper-cli /usr/local/bin/whisper-cli

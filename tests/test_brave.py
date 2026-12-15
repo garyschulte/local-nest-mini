@@ -50,7 +50,7 @@ class BraveTests(unittest.TestCase):
         self.api.requests = []
         self.api.replies = {}
         brave._context_unavailable = False
-        for p in (patch.dict(os.environ, {"BRAVE_API_KEY": "brave-key", "KEENABLE_API_KEY": "",
+        for p in (patch.dict(os.environ, {"BRAVE_API_KEY": "brave-key",
                                           "WEB_SEARCH": "auto", "BRAVE_LOCAL": "0", "BRAVE_NEWS": "1",
                                           "BRAVE_CONTEXT": "1"}),
                   patch.object(brave, "BASE_URL", f"http://127.0.0.1:{self.api.server_port}/res/v1"),
@@ -65,13 +65,13 @@ class BraveTests(unittest.TestCase):
 
     def test_web_search_uses_llm_context(self):
         self.api.replies["/llm/context"] = (200, {"grounding": {"generic": [
-            {"url": "https://example.com/tides", "title": "Tide <b>times</b>",
+            {"url": "https://www.example.com/tides", "title": "Tide <b>times</b>",
              "snippets": ["High tide at 9:14 &amp; 21:40.", "", "Low tide at 3:02."]},
             {"url": "https://example.org", "title": "Empty", "snippets": []},
         ], "map": []}, "sources": {}})
         results = json.loads(search("web_search", "newport oregon tides"))
-        self.assertEqual(results, [{"title": "Tide times", "url": "https://example.com/tides",
-                                    "snippets": ["High tide at 9:14 & 21:40.", "Low tide at 3:02."]}])
+        self.assertEqual(results, [{"title": "Tide times", "url": "https://www.example.com/tides",
+                                    "source": "example.com", "snippets": ["High tide at 9:14 & 21:40.", "Low tide at 3:02."]}])
         request = self.api.requests[0]
         self.assertEqual((request["endpoint"], request["key"]), ("/llm/context", "brave-key"))
         self.assertEqual(request["query"]["q"], ["newport oregon tides"])
@@ -82,7 +82,9 @@ class BraveTests(unittest.TestCase):
         self.api.replies["/web/search"] = (200, {"web": {"results": [
             {"title": "Plain", "url": "https://example.com", "description": "A snippet",
              "extra_snippets": ["Another"], "age": "1 day ago"}]}})
-        self.assertEqual(json.loads(search("web_search"))[0]["snippets"], ["A snippet", "Another"])
+        result = json.loads(search("web_search"))[0]
+        self.assertEqual(result["snippets"], ["A snippet", "Another"])
+        self.assertEqual(result["source"], "example.com")
         search("web_search")
         # The fallback is remembered: the second search goes straight to plain web search.
         self.assertEqual([r["endpoint"] for r in self.api.requests],
@@ -121,11 +123,12 @@ class BraveTests(unittest.TestCase):
                 return {"results": []}
             return {"results": [{"title": "Big game", "url": "https://news.example/game",
                                  "description": "The home team won.", "age": "3 days ago",
-                                 "meta_url": {"hostname": "news.example"}}]}
+                                 "meta_url": {"hostname": "news.example"},
+                                 "profile": {"name": "News Example"}}]}
         self.api.replies["/news/search"] = (200, news)
         self.assertEqual(json.loads(search("news_search", "seahawks")), [
             {"title": "Big game", "url": "https://news.example/game", "age": "3 days ago",
-             "source": "news.example", "snippets": ["The home team won."]}])
+             "source": "News Example", "snippets": ["The home team won."]}])
         self.assertEqual([r["query"]["freshness"] for r in self.api.requests], [["pw"], ["pm"]])
 
     # --- local_search ---
@@ -225,13 +228,8 @@ class BraveTests(unittest.TestCase):
             self.assertNotIn("news_search", web_tools.instructions())
 
     def test_choosing_a_backend(self):
-        with patch.dict(os.environ, {"KEENABLE_API_KEY": "k"}):
-            self.assertEqual(web_tools.provider(), "brave")  # Brave wins when both keys are set
-            with patch.dict(os.environ, {"WEB_SEARCH": "keenable"}):
-                self.assertEqual(web_tools.provider(), "keenable")
-                self.assertEqual(web_tools.max_calls(), 5)
-                self.assertEqual([t["function"]["name"] for t in web_tools.definitions()],
-                                 ["web_search", "read_web_page"])
+        self.assertEqual(web_tools.provider(), "brave")
+        self.assertEqual(web_tools.max_calls(), 2)
         with patch.dict(os.environ, {"WEB_SEARCH": "off"}):
             self.assertFalse(web_tools.available())
             self.assertEqual(web_tools.definitions(), [])

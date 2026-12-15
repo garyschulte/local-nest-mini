@@ -43,7 +43,6 @@ TEMPLATE = Path(os.environ.get("NATIVE_TEMPLATE", str(DATA_DIR / "native-templat
 NO_SPEECH_TEMPLATE = Path(os.environ.get("NATIVE_NOSPEECH_TEMPLATE",
                                          str(DATA_DIR / "native-nospeech.bin")))
 ASSISTANT_URL = os.environ.get("ASSISTANT_URL", "http://127.0.0.1:8099")
-ASSISTANT_LANG = os.environ.get("ASSISTANT_LANG", "auto")
 S3_HOST = "assistant-s3-pa.googleapis.com"
 S3_PORT = int(os.environ.get("S3_SERVER_PORT", "18444"))
 SILENCE = float(os.environ.get("S3_SILENCE", "0.9"))
@@ -157,16 +156,6 @@ class TLSHandshakeLog(logging.Handler):
             log("s3_tls_error", error=f"{type(exc).__name__}: {exc}")
 
 
-def _has_cyrillic(text):
-    return any("\u0400" <= char <= "\u04ff" for char in text)
-
-
-def _reply_lang(text):
-    if ASSISTANT_LANG != "auto":
-        return ASSISTANT_LANG
-    return "ru" if _has_cyrillic(text) else "en"
-
-
 # Written by nest_relay: data/s3-peers/<proxy local port> holds the address of
 # the speaker behind that tunnel. Our peer port is that local port.
 _TURN_SPEAKERS = {}
@@ -262,7 +251,7 @@ def _prepare_query(audio, task_id, byte_count, segment_sizes, received, follow_o
         "received": received,
     }
     _assistant("/task/start", json.dumps(start).encode(), "application/json")
-    text = _assistant(f"/transcribe?lang={ASSISTANT_LANG}", audio,
+    text = _assistant("/transcribe?lang=en", audio,
                       "application/octet-stream", task_id).get("text", "")
     query = strip_wake_word(text)
     if not query:
@@ -271,7 +260,7 @@ def _prepare_query(audio, task_id, byte_count, segment_sizes, received, follow_o
         return None
     result = _assistant("/answer", json.dumps({
         "text": query,
-        "lang": _reply_lang(query),
+        "lang": "en",
         "play": False,
         "native_ack": True,
         "task_id": task_id,
@@ -323,7 +312,7 @@ class VoiceUpload:
                         raise ValueError("Voice Live capture needs a loopback assistant URL")
                     _, self.writer = await asyncio.wait_for(
                         asyncio.open_connection(url.hostname, url.port or 80), 2)
-                    query = urllib.parse.urlencode({"task_id": self.task_id, "lang": ASSISTANT_LANG})
+                    query = urllib.parse.urlencode({"task_id": self.task_id})
                     self.writer.write(
                         f"POST /voice/live?{query} HTTP/1.1\r\nHost: {url.netloc}\r\n"
                         "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n".encode("ascii"))

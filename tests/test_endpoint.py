@@ -73,7 +73,7 @@ class TranscriptFilterTest(unittest.TestCase):
     def test_noise_transcripts(self):
         for text in ("", "おい", "...", "Thank you.", "you", "Продолжение следует..."):
             self.assertTrue(is_noise_transcript(text), text)
-        for text in ("Hello?", "What's the weather tomorrow?", "Супер большая бутылка хубабубы."):
+        for text in ("Hello?", "What's the weather tomorrow?", "Play some jazz."):
             self.assertFalse(is_noise_transcript(text), text)
 
 

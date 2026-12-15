@@ -68,7 +68,7 @@ class ProcessorTests(unittest.TestCase):
         self.api.prefix_sent = threading.Event()
         self.api.release = threading.Event()
         self.api.status = 200
-        self.reply = "Привет! Как дела?"
+        self.reply = "Hello! How are you?"
         self.api.body = json.dumps({"choices": [{"message": {"content": self.reply}}]}).encode()
         env = patch.dict(os.environ, {
             "LLM_BASE_URL": f"http://127.0.0.1:{self.api.server_port}/v1/",
@@ -78,7 +78,7 @@ class ProcessorTests(unittest.TestCase):
         self.addCleanup(env.stop)
 
     def test_prompt_unicode_markup_and_optional_fields(self):
-        self.assertEqual(processor.respond("  Привет  "), self.reply)
+        self.assertEqual(processor.respond("  Hello  "), self.reply)
         request = self.api.requests[0]
         self.assertEqual(request["path"], "/v1/chat/completions")
         self.assertIsNone(request["authorization"])
@@ -86,7 +86,7 @@ class ProcessorTests(unittest.TestCase):
             "model": "local-model",
             "messages": [
                 {"role": "system", "content": processor.SYSTEM_PROMPT},
-                {"role": "user", "content": "Привет"},
+                {"role": "user", "content": "Hello"},
             ],
         })
 
@@ -400,22 +400,22 @@ class ProcessorTests(unittest.TestCase):
         self.api.bodies = [json.dumps({"choices": [{"message": message}]}).encode()
                            for message in messages]
 
-    def test_search_and_page_read_feed_final_reply_without_polluting_history(self):
+    def test_two_searches_feed_final_reply_without_polluting_history(self):
         search = self.tool_call(1)
-        read = self.tool_call(2, "read_web_page", '{"url":"https://example.com/news"}')
+        read = self.tool_call(2, "news_search", '{"query":"today"}')
         self.queue_messages({"content": None, "tool_calls": [search]},
                             {"content": None, "tool_calls": [read]},
                             {"content": "Here is the verified answer."})
-        with patch.dict(os.environ, {"KEENABLE_API_KEY": "test"}), \
+        with patch.dict(os.environ, {"BRAVE_API_KEY": "test", "BRAVE_LOCAL": "0"}), \
              patch.object(processor.web_tools, "execute", side_effect=["search results", "page content"]) as execute:
             self.assertEqual(processor.respond("What happened today?"), "Here is the verified answer.")
         self.assertEqual(execute.call_args_list[0].args, ("web_search", search["function"]["arguments"]))
-        self.assertEqual(execute.call_args_list[1].args, ("read_web_page", read["function"]["arguments"]))
+        self.assertEqual(execute.call_args_list[1].args, ("news_search", read["function"]["arguments"]))
         messages = self.api.requests[-1]["body"]["messages"]
         self.assertEqual([m["content"] for m in messages if m["role"] == "tool"],
                          ["search results", "page content"])
         self.assertEqual([t["function"]["name"] for t in self.api.requests[0]["body"]["tools"]],
-                         ["web_search", "read_web_page"])
+                         ["web_search", "news_search"])
         self.assertEqual(list(processor._history), [
             {"role": "user", "content": "What happened today?"},
             {"role": "assistant", "content": "Here is the verified answer."},
@@ -426,7 +426,7 @@ class ProcessorTests(unittest.TestCase):
         self.queue_messages(*rounds, {"content": "Final answer"},
                             {"content": None, "tool_calls": [self.tool_call(6)]},
                             {"content": "Follow-up answer"})
-        with patch.dict(os.environ, {"KEENABLE_API_KEY": "test"}), \
+        with patch.dict(os.environ, {"BRAVE_API_KEY": "test", "WEB_TOOL_CALLS": "5"}), \
              patch.object(processor.web_tools, "execute", return_value="evidence") as execute:
             self.assertEqual(processor.respond("Research this"), "Final answer")
             self.assertEqual(execute.call_count, 5)
@@ -441,21 +441,20 @@ class ProcessorTests(unittest.TestCase):
     def test_brave_offers_search_only_and_allows_two_calls(self):
         rounds = [{"content": None, "tool_calls": [self.tool_call(i)]} for i in range(2)]
         self.queue_messages(*rounds, {"content": "From the snippets."})
-        with patch.dict(os.environ, {"BRAVE_API_KEY": "test", "KEENABLE_API_KEY": "", "BRAVE_LOCAL": "0"}), \
+        with patch.dict(os.environ, {"BRAVE_API_KEY": "test", "BRAVE_LOCAL": "0"}), \
              patch.object(processor.web_tools, "execute", return_value="snippets") as execute:
             self.assertEqual(processor.respond("Who won last night?"), "From the snippets.")
         self.assertEqual(execute.call_count, 2)
         first, final = self.api.requests[0]["body"], self.api.requests[-1]["body"]
         self.assertEqual([t["function"]["name"] for t in first["tools"]], ["web_search", "news_search"])
         self.assertIn("at most two times", first["messages"][0]["content"])
-        self.assertNotIn("read_web_page", first["messages"][0]["content"])
         self.assertEqual(final["tool_choice"], "none")
         self.assertIn("two-tool limit", final["messages"][-1]["content"])
 
     def test_tool_budget_counts_each_call_in_an_oversized_batch(self):
         self.queue_messages({"content": None, "tool_calls": [self.tool_call(i) for i in range(8)]},
                             {"content": "Answer from five searches"})
-        with patch.dict(os.environ, {"KEENABLE_API_KEY": "test"}), \
+        with patch.dict(os.environ, {"BRAVE_API_KEY": "test", "WEB_TOOL_CALLS": "5"}), \
              patch.object(processor.web_tools, "execute", return_value="evidence") as execute:
             self.assertEqual(processor.respond("Research"), "Answer from five searches")
             self.assertEqual(execute.call_count, 5)
@@ -468,15 +467,15 @@ class ProcessorTests(unittest.TestCase):
     def test_invalid_tool_arguments_use_budget_without_external_requests(self):
         self.queue_messages({"tool_calls": [self.tool_call(i, arguments='{"query":""}')
                                             for i in range(5)]}, {"content": "Could not verify"})
-        with patch.dict(os.environ, {"KEENABLE_API_KEY": "test"}), \
-             patch.object(processor.web_tools, "_request") as request:
+        with patch.dict(os.environ, {"BRAVE_API_KEY": "test", "WEB_TOOL_CALLS": "5"}), \
+             patch.object(processor.web_tools.brave, "_get") as request:
             self.assertEqual(processor.respond("Research"), "Could not verify")
             request.assert_not_called()
         self.assertEqual(self.api.requests[-1]["body"]["tool_choice"], "none")
 
     def test_provider_ignoring_disabled_tools_cannot_run_more_tools(self):
         self.queue_messages(*[{"tool_calls": [self.tool_call(i)]} for i in range(6)])
-        with patch.dict(os.environ, {"KEENABLE_API_KEY": "test"}), \
+        with patch.dict(os.environ, {"BRAVE_API_KEY": "test", "WEB_TOOL_CALLS": "5"}), \
              patch.object(processor.web_tools, "execute", return_value="evidence") as execute:
             self.assertIn("tool use was disabled", processor.respond("Research"))
             self.assertEqual(execute.call_count, 5)
@@ -494,8 +493,8 @@ class ProcessorTests(unittest.TestCase):
 
     def test_stream_emits_first_sentence_without_waiting_for_newline_or_opt_in(self):
         self.api.content_type = "text/event-stream"
-        self.api.prefix = self.sse({"content": "Привет."}, {"content": " "}, finish=None)
-        self.api.body = self.sse({"content": "Как дела?\n"})
+        self.api.prefix = self.sse({"content": "Hello."}, {"content": " "}, finish=None)
+        self.api.body = self.sse({"content": "How are you?\n"})
         heard = threading.Event()
         lines, result = [], []
         def sentence(text):
@@ -503,18 +502,18 @@ class ProcessorTests(unittest.TestCase):
             heard.set()
         with patch.dict(os.environ, {"LLM_STREAMING": "auto"}):
             worker = threading.Thread(target=lambda: result.append(
-                processor.respond("Привет", on_sentence=sentence)))
+                processor.respond("Hello", on_sentence=sentence)))
             worker.start()
             try:
                 self.assertTrue(heard.wait(2), "first sentence waited for the full response")
-                self.assertEqual(lines, ["Привет."])
+                self.assertEqual(lines, ["Hello."])
                 self.assertTrue(worker.is_alive())
                 self.assertEqual(list(processor._history), [])
             finally:
                 self.api.release.set()
                 worker.join(3)
-        self.assertEqual(result, ["Привет. Как дела?"])
-        self.assertEqual(lines, ["Привет.", "Как дела?"])
+        self.assertEqual(result, ["Hello. How are you?"])
+        self.assertEqual(lines, ["Hello.", "How are you?"])
         self.assertTrue(self.api.requests[0]["body"]["stream"])
         self.assertEqual(processor._history[-1]["content"], result[0])
 
@@ -529,13 +528,44 @@ class ProcessorTests(unittest.TestCase):
             ])
         self.api.bodies = [self.sse(*calls, finish="tool_calls"), self.sse({"content": "Verified.\n"})]
         lines = []
-        with patch.dict(os.environ, {"LLM_STREAMING": "1", "KEENABLE_API_KEY": "test"}), \
+        with patch.dict(os.environ, {"LLM_STREAMING": "1", "BRAVE_API_KEY": "test", "WEB_TOOL_CALLS": "5"}), \
              patch.object(processor.web_tools, "execute", return_value="evidence") as execute:
             self.assertEqual(processor.respond("Research", on_sentence=lines.append), "Verified.")
         self.assertEqual(execute.call_count, 5)
         self.assertEqual(execute.call_args.args, ("web_search", '{"query":"facts"}'))
-        self.assertEqual(lines, ["Verified."])
+        self.assertEqual(lines, ["Let me look that up.", "Verified."])
         self.assertEqual(self.api.requests[-1]["body"]["tool_choice"], "none")
+
+    def test_first_search_is_announced_once_and_kept_out_of_the_reply(self):
+        news = self.tool_call(1, "news_search")
+        self.queue_messages({"content": None, "tool_calls": [news]},
+                            {"content": None, "tool_calls": [self.tool_call(2)]},
+                            {"content": "According to NPR, it passed.\n"})
+        heard = []
+        def execute(name, arguments):
+            heard.append(f"<{name}>")
+            return "results"
+        with patch.dict(os.environ, {"LLM_STREAMING": "0", "BRAVE_API_KEY": "test"}), \
+             patch.object(processor.web_tools, "execute", side_effect=execute):
+            reply = processor.respond("What happened with the bill?", on_sentence=heard.append)
+        self.assertEqual(reply, "According to NPR, it passed.")
+        self.assertEqual(heard, ["Let me check the news.", "<news_search>", "<web_search>",
+                                 "According to NPR, it passed."])
+        self.assertEqual(processor._history[-1]["content"], reply)
+        self.assertIn("According to NPR", self.api.requests[0]["body"]["messages"][0]["content"])
+
+    def test_announcements_can_be_turned_off(self):
+        for env, question, expected in (({}, "Who won?", ["Let me look that up.", "Done."]),
+                                        ({"WEB_TOOL_ANNOUNCE": "0"}, "Who won?", ["Done."])):
+            with self.subTest(env=env):
+                processor._history.clear()
+                self.queue_messages({"content": None, "tool_calls": [self.tool_call(1)]},
+                                    {"content": "Done.\n"})
+                heard = []
+                with patch.dict(os.environ, {"LLM_STREAMING": "0", "BRAVE_API_KEY": "test", **env}), \
+                     patch.object(processor.web_tools, "execute", return_value="results"):
+                    processor.respond(question, on_sentence=heard.append)
+                self.assertEqual(heard, expected)
 
     def test_a_skill_reply_streams_sentence_by_sentence(self):
         reply = "We talked about tea. You prefer green. Then the weather."
@@ -580,7 +610,7 @@ class ProcessorTests(unittest.TestCase):
 
     def test_responses_wire_format_with_tools_and_reasoning(self):
         self.api.body = json.dumps(self.response_result('Verified answer.')).encode()
-        with patch.dict(os.environ, {'LLM_API': 'responses', 'KEENABLE_API_KEY': 'test',
+        with patch.dict(os.environ, {'LLM_API': 'responses', 'BRAVE_API_KEY': 'test', 'WEB_TOOL_CALLS': '5',
                                     'LLM_REASONING_EFFORT': 'low'}):
             self.assertEqual(processor.respond('Hello'), 'Verified answer.')
         request = self.api.requests[0]
@@ -602,7 +632,7 @@ class ProcessorTests(unittest.TestCase):
                   'name': 'web_search', 'arguments': '{"query":"facts"}'} for i in range(7)]
         self.api.bodies = [json.dumps(self.response_result(output=[reasoning, *calls])).encode(),
                            json.dumps(self.response_result('Verified.')).encode()]
-        with patch.dict(os.environ, {'LLM_API': 'responses', 'KEENABLE_API_KEY': 'test'}), \
+        with patch.dict(os.environ, {'LLM_API': 'responses', 'BRAVE_API_KEY': 'test', 'WEB_TOOL_CALLS': '5'}), \
              patch.object(processor.web_tools, 'execute', return_value='evidence') as execute:
             self.assertEqual(processor.respond('Research'), 'Verified.')
         self.assertEqual(execute.call_count, 5)
@@ -656,11 +686,11 @@ class ProcessorTests(unittest.TestCase):
             self.response_events({'type': 'response.output_text.delta', 'delta': 'Verified.\n'},
                                  {'type': 'response.completed', 'response': self.response_result('Verified.\n')})]
         lines = []
-        with patch.dict(os.environ, {'LLM_API': 'responses', 'LLM_STREAMING': '1', 'KEENABLE_API_KEY': 'test'}), \
+        with patch.dict(os.environ, {'LLM_API': 'responses', 'LLM_STREAMING': '1', 'BRAVE_API_KEY': 'test', 'WEB_TOOL_CALLS': '5'}), \
              patch.object(processor.web_tools, 'execute', return_value='evidence') as execute:
             self.assertEqual(processor.respond('Research', on_sentence=lines.append), 'Verified.')
         execute.assert_called_once_with('web_search', '{"query":"facts"}')
-        self.assertEqual(lines, ['Verified.'])
+        self.assertEqual(lines, ['Let me look that up.', 'Verified.'])
         self.assertEqual(self.api.requests[-1]['body']['input'][1:3], [reasoning, call])
 
     def test_responses_incomplete_output_is_not_committed(self):
@@ -672,14 +702,12 @@ class ProcessorTests(unittest.TestCase):
         self.assertEqual(list(processor._history), [])
 
     def test_prompt_asks_for_plain_speech_without_sound_tags(self):
-        for backend in ("omnivoice",):
-            with self.subTest(backend=backend), patch.dict(os.environ, {"TTS_BACKEND": backend}):
-                processor.respond("Hello")
-                prompt = self.api.requests[-1]["body"]["messages"][0]["content"]
-                self.assertEqual(prompt, processor.SYSTEM_PROMPT)
-                self.assertNotRegex(prompt, r"\[[A-Za-z-]+\]")  # no sound tags offered
-                for legacy in ("<sound>", "(((", "# Voice", "# Sounds"):
-                    self.assertNotIn(legacy, prompt)
+        processor.respond("Hello")
+        prompt = self.api.requests[-1]["body"]["messages"][0]["content"]
+        self.assertEqual(prompt, processor.SYSTEM_PROMPT)
+        self.assertNotRegex(prompt, r"\[[A-Za-z-]+\]")  # no sound tags offered
+        for legacy in ("<sound>", "(((", "# Voice", "# Sounds"):
+            self.assertNotIn(legacy, prompt)
 
     def test_empty_input_and_missing_configuration_do_not_call_api(self):
         with self.assertRaises(ValueError):
@@ -687,26 +715,20 @@ class ProcessorTests(unittest.TestCase):
         for name in ("LLM_BASE_URL", "LLM_MODEL"):
             with self.subTest(name=name), patch.dict(os.environ, {name: ""}):
                 self.assertEqual(processor.respond("Hello"),
-                                 "Не получилось сгенерировать ответ. Диктую ошибку: "
+                                 "Sorry, I couldn't generate an answer. The error was: "
                                  "LLM_BASE_URL and LLM_MODEL must be configured")
         self.assertEqual(self.api.requests, [])
 
-    def test_error_reply_follows_assistant_lang(self):
-        self.api.status = 404
-        with patch.dict(os.environ, {"ASSISTANT_LANG": "en"}):
-            self.assertEqual(processor.respond("Hello"),
-                             "Sorry, I couldn't generate an answer. The error was: LLM API returned HTTP 404")
-
     def test_invalid_base_url(self):
         with patch.dict(os.environ, {"LLM_BASE_URL": "file:///tmp/llm"}):
-            self.assertIn("Диктую ошибку: LLM_BASE_URL must be an HTTP(S) API base URL",
+            self.assertIn("The error was: LLM_BASE_URL must be an HTTP(S) API base URL",
                           processor.respond("Hello"))
 
     def test_api_failure_does_not_expose_provider_body(self):
         self.api.status = 401
         self.api.body = b"private provider error"
         self.assertEqual(processor.respond("Hello"),
-                         "Не получилось сгенерировать ответ. Диктую ошибку: LLM API returned HTTP 401")
+                         "Sorry, I couldn't generate an answer. The error was: LLM API returned HTTP 401")
 
     def test_invalid_and_empty_responses_become_spoken_errors(self):
         for body in (b"not json", b"{}", b"null", b'{"choices": []}',
@@ -715,12 +737,12 @@ class ProcessorTests(unittest.TestCase):
             with self.subTest(body=body):
                 self.api.body = body
                 self.assertTrue(processor.respond("Hello").startswith(
-                    "Не получилось сгенерировать ответ. Диктую ошибку: LLM API returned"))
+                    "Sorry, I couldn't generate an answer. The error was: LLM API returned"))
 
     def test_timeout_becomes_a_spoken_error(self):
         with patch.object(processor, "urlopen", side_effect=TimeoutError):
             self.assertEqual(processor.respond("Hello"),
-                             "Не получилось сгенерировать ответ. Диктую ошибку: "
+                             "Sorry, I couldn't generate an answer. The error was: "
                              "LLM API request failed or timed out")
 
     def test_cancellation_is_not_spoken(self):
@@ -734,7 +756,7 @@ class ProcessorTests(unittest.TestCase):
     def test_api_failure_reaches_tts_and_playback(self):
         self.api.status = 503
         self.api.body = b"private provider error"
-        reply = "Не получилось сгенерировать ответ. Диктую ошибку: LLM API returned HTTP 503"
+        reply = "Sorry, I couldn't generate an answer. The error was: LLM API returned HTTP 503"
         for path in ("/answer", "/turn"):
             with self.subTest(path=path):
                 self.assert_reply_reaches_playback(reply, path)
@@ -756,7 +778,7 @@ class ProcessorTests(unittest.TestCase):
             with patch.object(server, "TASKS", store), \
                  patch.object(server, "DATA_DIR", Path(temp)), \
                  patch.object(server, "OUTPUT_MODE", "cast"), \
-                 patch.object(server, "transcribe_audio", return_value="Привет"), \
+                 patch.object(server, "transcribe_audio", return_value="Hello"), \
                  patch.object(server, "synthesize", return_value=audio) as synthesize, \
                  patch.object(server, "PLAYER", player):
                 http = ThreadingHTTPServer(("127.0.0.1", 0), QuietHandler)
@@ -765,7 +787,7 @@ class ProcessorTests(unittest.TestCase):
                 try:
                     req = Request(f"http://127.0.0.1:{http.server_port}{path}?play=1",
                                   data=(b"recorded audio" if path == "/turn" else
-                                        json.dumps({"text": "Привет", "play": True}).encode()),
+                                        json.dumps({"text": "Hello", "play": True}).encode()),
                                   headers={"Content-Type": "application/json"})
                     with urlopen(req, timeout=3) as response:
                         result = json.load(response)
@@ -774,7 +796,7 @@ class ProcessorTests(unittest.TestCase):
                     http.server_close()
                     thread.join()
             self.assertEqual(result["response"], reply)
-            synthesize.assert_called_once_with(reply, "auto", result["task_id"])
+            synthesize.assert_called_once_with(reply, "en", result["task_id"])
             player.play.assert_called_once_with(result["audio_url"], result["task_id"])
             self.assertEqual(store.get(result["task_id"])["status"], "done")
 

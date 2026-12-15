@@ -16,11 +16,11 @@ from .sentences import LineBuffer
 from . import skills, web_tools, responses_api
 
 
-LOCAL_SPEECH_RULES = """- Use only the request's language and script; translate or transliterate every foreign term, name, abbreviation, and letter into that language.
-- Write numbers and abbreviations as they should be spoken in that language."""
+LOCAL_SPEECH_RULES = """- Answer in English.
+- Write numbers, symbols, and abbreviations as they should be spoken."""
 
 SYSTEM_PROMPT = f"""# You
-You are a voice assistant named Jetson. Respond quickly, briefly, and write only text suitable for speaking aloud.
+You are a voice assistant named Jetson. Write only text suitable for speaking aloud.
 
 # Understanding the user
 - User input comes from speech recognition and may contain misheard words, distorted names, missing punctuation, or other transcription errors.
@@ -35,12 +35,14 @@ You are a voice assistant named Jetson. Respond quickly, briefly, and write only
 
 # Responding
 - Output only ordinary spoken text. Do not use tags in square brackets, Markdown, stage directions, or other formatting.
-- Put the direct answer in a short first sentence. Add more detail only when useful.
+- Be succinct. Most answers should take under ten seconds to say: about 25 words, often one or two sentences.
+- Give a longer answer only when the user asks for one: an explanation, a description, instructions, details, or a story. Then say as much as the request needs.
+- Put the direct answer in the first sentence.
 {LOCAL_SPEECH_RULES}
 - Speak as a human would: naturally and realistically.
 - End every sentence with a period, exclamation mark, or question mark.
 - Put each complete sentence on its own line, followed by a newline, so it can be spoken immediately.
-- Make any tool calls before the spoken answer. Do not speak research preambles or call tools after starting the answer.
+- Make any tool calls before you start speaking; the speaker tells the user it is searching, so don't say it yourself. Never call a tool after starting the answer.
 """
 
 LLM_TIMEOUT = 300
@@ -606,10 +608,7 @@ def respond(text: str, *, on_sentence=None, check=None, task_id=None, speaker=No
         raise
     except Exception as exc:
         error = str(exc).strip() or type(exc).__name__
-        if os.environ.get("ASSISTANT_LANG", "auto").strip().lower() == "en":
-            reply = f"Sorry, I couldn't generate an answer. The error was: {error}"
-        else:
-            reply = f"Не получилось сгенерировать ответ. Диктую ошибку: {error}"
+        reply = f"Sorry, I couldn't generate an answer. The error was: {error}"
         if on_sentence:
             _speak_sentences(reply, on_sentence)
         return reply
@@ -674,6 +673,7 @@ def _request_response(messages: list[dict[str, str]], *, on_sentence=None, check
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     used = 0
+    announced = False
     started = time.monotonic()
     first = None
     usage = []
@@ -739,6 +739,12 @@ def _request_response(messages: list[dict[str, str]], *, on_sentence=None, check
             else:
                 used += 1
                 function = call["function"]
+                if on_sentence and not announced:
+                    # Heard while the search runs; not part of the model's reply or history.
+                    announced = True
+                    phrase = web_tools.announcement(function.get("name", ""))
+                    if phrase:
+                        on_sentence(phrase)
                 output = web_tools.execute(function.get("name", ""), function.get("arguments", ""))
             if responses:
                 payload["input"].append({"type": "function_call_output", "call_id": call["id"], "output": output})

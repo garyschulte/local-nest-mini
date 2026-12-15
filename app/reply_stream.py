@@ -187,8 +187,8 @@ class ReplyStreams:
     def start(self, task_id, text, lang):
         if not text.strip():
             raise ValueError("input must not be empty")
-        if lang not in {"en", "ru", "auto"}:
-            raise ValueError("lang must be auto, en, or ru")
+        if lang not in {"en", "auto"}:
+            raise ValueError("Only English is supported")
         with self.lock:
             if task_id in self.jobs:
                 raise ValueError("A streaming reply already exists for this task")

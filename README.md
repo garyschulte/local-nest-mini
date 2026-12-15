@@ -69,8 +69,7 @@ the Compose user unit; `make nest-logs` follows the Nest containers. Building
 A healthy S3 dependency is checked with TLS and HTTP/2 before the proxy starts.
 The existing gateway continues to own port 80 and forward `/nest/` to 53412.
 
-The `runtime` image target uses Silero/Pocket CPU speech. The `omnivoice` target
-retains the optional legacy backend; it is not built or selected by this stack.
+The `runtime` image target speaks with Piper on the CPU.
 Legacy host setup scripts and `run.sh` remain for standalone installs; do not
 start that full host supervisor alongside the Compose stack.
 
@@ -117,7 +116,7 @@ includes at most 50 conversation messages plus the system instructions. Concurre
 turns are processed in order. History lives in memory and resets on service
 restart. Failed requests and spoken error messages are not saved in history. STT
 and TTS remain local; transcripts go to your configured LLM provider. If generation
-fails, the reply becomes “Не получилось сгенерировать ответ. Диктую ошибку: …”
+fails, the reply becomes “Sorry, I couldn't generate an answer. The error was: …”
 with the error message, and continues through TTS and playback.
 
 `LLM_API=auto` (default) uses `/responses` on `api.openai.com` and
@@ -153,8 +152,9 @@ has a `web_tool` line for each search (without the query).
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `BRAVE_API_KEY` | | your Brave Search API key; turns Brave on |
-| `WEB_SEARCH` | `auto` | `brave`, `keenable` or `off`; `auto` prefers Brave when both keys are set |
-| `WEB_TOOL_CALLS` | 2 (Brave), 5 (Keenable) | tool calls allowed per answer |
+| `WEB_SEARCH` | `auto` | `off` turns search off even with a key |
+| `WEB_TOOL_CALLS` | 2 | tool calls allowed per answer |
+| `WEB_TOOL_ANNOUNCE` | `1` | when the model starts a search, the speaker says so ("Let me look that up.", "Let me check the news.") while it runs; the answer then names its source. Only for streamed replies; `0` turns it off |
 | `BRAVE_CONTEXT` | 1 | `web_search` uses LLM Context; 0 for plain web search |
 | `BRAVE_CONTEXT_TOKENS` | 1536 | LLM Context budget (1024–32768); more is slower on the Jetson |
 | `BRAVE_NEWS` | 1 | offer `news_search` |
@@ -167,11 +167,8 @@ has a `web_tool` line for each search (without the query).
 The model must support tools: `ollama show <model>` lists `tools` under
 Capabilities.
 
-**Keenable**: set `KEENABLE_API_KEY` in `.env` to enable Keenable `web_search` and
-`read_web_page`, matching the web tools in `context-tg`. The assistant can search
-for current facts and read relevant sources before giving a spoken answer.
-Each response has a hard limit of **five tool calls total** (`WEB_TOOL_CALLS`), including page
-reads, failed calls and calls in the same batch. Once exhausted, the model gets
+Each response has a hard limit on tool calls (`WEB_TOOL_CALLS`), including
+failed calls and calls in the same batch. Once exhausted, the model gets
 one final request with tool use disabled. The next user message starts a fresh
 allowance. Tool results are limited to 16 KB each and stay within the current
 response; the shared 50-message history retains user messages and final replies.
@@ -181,11 +178,10 @@ the first complete sentence is available when Cast is enabled and its receiver
 SDK is cached locally. Set
 `LLM_STREAMING=0` in `.env` to send the full reply as one clip, or `1` to
 explicitly enable streaming for native `/answer` clients that acknowledge delivery.
-The model is instructed to put the direct answer in a short first sentence and
-put each sentence on its own line. Silero and Pocket stay loaded in a shared
-CPU worker across sentences and requests; each sentence becomes a WAV clip.
-The optional OmniVoice GPU backend uses its native `--stream-by-line -o -`
-mode, with per-sentence CPU inference as fallback after a native GPU failure.
+The model is instructed to keep answers under about ten seconds unless asked
+for an explanation, to put the direct answer first, and to put each sentence on
+its own line. Piper stays loaded in a CPU worker across sentences and requests;
+each sentence becomes a WAV clip.
 Sentence punctuation followed by whitespace also releases the sentence without
 waiting for a newline. Any remaining text is flushed when the stream ends.
 
@@ -197,7 +193,7 @@ clip finishes before the next starts. Synthesis runs ahead with bounded queues.
 This requires `PLAYER_ENABLED=1` and the offline Cast receiver assets from
 `host/setup-cast.sh`. Interrupting the task stops queued playback, and a new
 streaming turn supersedes the previous turn's remaining speech. History saves
-the complete final response, and the five-tool budget still applies to the
+the complete final response, and the tool budget still applies to the
 whole response. Browser Test pipelines keep their explicit playback controls.
 
 The monitor shows the estimated time from the detected end of speech until the
@@ -206,14 +202,11 @@ the end of speech. The Nest's buffering and speaker playback start happen after
 this measurement.
 
 Research: the [chat streaming API](https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events)
-emits text deltas rather than sentence events. [OmniVoice's native CLI](https://github.com/ServeurpersoCom/omnivoice.cpp/blob/master/docs/ARCHITECTURE.md)
-supports incremental stdin and separate WAV headers per input line, which this
-optional OmniVoice path uses.
+emits text deltas rather than sentence events.
 
 LLM and local assistant HTTP requests allow five minutes (300 seconds) per
 request; `/answer` includes LLM generation and TTS (up to the first audio clip
-in streaming mode). Whisper inference also allows five minutes. OmniVoice retains its internal
-ten-minute limit. S3 heartbeats continue during processing, but these timeouts
+in streaming mode). Whisper inference also allows five minutes. S3 heartbeats continue during processing, but these timeouts
 do not override any deadline enforced by the Nest itself.
 
 For offline Cast playback, run `bash host/setup-cast.sh` once to cache the public
@@ -221,54 +214,19 @@ receiver SDK, then restart. The proxy serves a local WAV receiver at the Nest's
 default receiver URL; other Google requests stay blocked. No receiver assets
 are downloaded at runtime.
 
-**Silero v5.6 / Xenia** for Russian and **Piper / en_GB-alba-medium** for English
-are the default (`TTS_BACKEND=silero_pocket`). **Pocket TTS 2M / Alba** speaks
-English instead when the Piper voice is missing or `FAST_TTS_ENGLISH=pocket`;
-Piper is several times faster on small CPUs. Run `bash host/setup-fast-tts.sh` to
-prepare the separate CPU environment and local assets, then restart the service.
-Both models warm up at startup and remain resident across requests, using two
-CPU threads by default. `FAST_TTS_THREADS`, `FAST_TTS_PYTHON`, and `FAST_TTS_DIR`
-override the thread count, interpreter, and asset directory. Requests are
-serialized; cancellation stops the active worker and the next request starts
-a fresh one. Sentence streaming uses the same resident worker. Runtime inference
-is offline and uses no GPU. Each TTS task reports the selected engine and timing.
+Speech is **Piper** (`PIPER_VOICE`, default `en_GB-alba-medium`), English only.
+Run `bash host/setup-fast-tts.sh` to prepare the separate CPU environment and
+download the voice, then restart the service. The voice warms up at startup and
+stays resident across requests. `FAST_TTS_THREADS`, `FAST_TTS_PYTHON`, and
+`FAST_TTS_DIR` override the thread count, interpreter, and asset directory.
+Requests are serialized; cancellation stops the active worker and the next
+request starts a fresh one. Sentence streaming uses the same resident worker.
+Runtime inference is offline and uses no GPU. Each TTS task reports the voice
+that spoke and its timing. Square-bracket sound tags an LLM may emit
+(`[laughter]`) are removed before synthesis.
 
-These models do not reliably handle mixed-language text. The LLM is instructed
-to use only the request's language and script, translating or transliterating
-foreign terms, names, abbreviations and letters (for example, `Хоуминг` in a
-Russian reply). This is a generation instruction, not a hard output filter.
-
-**OmniVoice** remains an optional backend for English and Russian, with 24 refinement steps.
-Each reply first checks free VRAM on the discrete GPU (two amdgpu sysfs reads).
-With more than 1.7 GiB free it runs
-[omnivoice.cpp](https://github.com/ServeurpersoCom/omnivoice.cpp) on Vulkan with a
-Q8_0 transformer and F32 codec: about 2.3 s for a 5.7 s Russian reply, peaking at
-1.3–1.6 GiB VRAM, released when the reply is done. Otherwise, or if the GPU run
-fails, it uses the optimized PyTorch CPU path (six threads, BF16 transformer, FP32
-codec): about 13 s for the same reply and 5 GiB RAM. Both clone the saved
-synthetic English voice reference, so their voices match closely but not
-bit-for-bit. Text normalization is disabled; Laylo writes numbers as spoken words.
-The LLM prompt asks for plain speech, and square-bracket sound tags are removed
-before synthesis. Each TTS task reports the engine, timing, and VRAM or RAM; a CPU
-run also records why the GPU was skipped. Requests are serialized. Runtime
-inference is offline.
-
-Legacy setup: `bash host/setup-omnivoice.sh` (CPU path), then optionally
-`bash host/setup-omnivoice-vulkan.sh` inside the build toolbox (GPU path). Select
-`TTS_BACKEND=omnivoice` in `config.env` and run **`./run.sh install`**; the unit
-has `MemoryHigh=6G` and `MemoryMax=8G` for the CPU path's ~5.2 GiB peak. Settings:
-`OMNIVOICE_GPU=auto|off`, `OMNIVOICE_GPU_MIN_FREE_MIB=1740`,
-`OMNIVOICE_GPU_STEPS=24`, `OMNIVOICE_GPU_DEVICE=Vulkan0`, `OMNIVOICE_THREADS=6`,
-`OMNIVOICE_STEPS_EN=24`, `OMNIVOICE_STEPS_RU=24`. Paths can be overridden with
-`OMNIVOICE_PYTHON`, `OMNIVOICE_DIR`, `OMNIVOICE_REFERENCE`, `OMNIVOICE_GPU_BIN`,
-`OMNIVOICE_GPU_MODEL`, and `OMNIVOICE_GPU_CODEC`.
-
-Local-infra Compose builds the Silero/Pocket inference environment and mounts local
-model assets read-only, with an 8 GiB assistant limit. The optional `omnivoice`
-image target is separate from the default runtime.
-
-The optional OmniVoice CPU weights and environment remain because
-they provide the fallback when the GPU is busy.
+Local-infra Compose builds the Piper environment and mounts local model assets
+read-only.
 
 ### Azure Voice Live
 
@@ -277,14 +235,10 @@ Voice Live and send replies over a single live MP3 Cast stream. Use an Azure
 OpenAI resource in `LLM_BASE_URL` and configure `LLM_MODEL` and `LLM_API_KEY`
 for that resource. This mode requires `PLAYER_ENABLED=1` and the local Cast
 receiver assets. The assistant uses Azure Speech for transcription and streams
-Ava Multilingual for English replies and Harper 2.1 Flash in narrator style
-for Russian replies. Russian Voice Live replies preserve the spelling of
-foreign names, technical terms, and acronyms. The local speech models generate
-tool announcements and speak fallback replies.
+Ava for replies. Piper speaks the tool announcements and fallback replies.
 
 The Nest endpointer closes the native turn quietly before Cast playback.
-Tool calls can start Cast with a short localized spoken status. Related
-web searches and source reads share one announcement per turn. If Voice
+Tool calls can start Cast with a short spoken status, one per turn. If Voice
 Live fails before the answer starts, the assistant tries local transcription
 and the existing text pipeline. Set `NEST_VOICE_LIVE=0` to return to native
 reply playback.

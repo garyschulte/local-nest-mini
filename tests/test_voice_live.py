@@ -4,14 +4,13 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from app import processor
 from app.cast_stream import CastStream
 from app.tasks import TaskStore
 from app.voice_live import VoiceLive
 
 
 class VoiceLiveTests(unittest.TestCase):
-    def test_tool_status_precedes_execution_and_russian_streams_harper(self):
+    def test_tool_status_precedes_execution(self):
         voice = VoiceLive.__new__(VoiceLive)
         voice.tools = [object()]
         voice.send = Mock()
@@ -21,29 +20,24 @@ class VoiceLiveTests(unittest.TestCase):
         voice.events = Mock(side_effect=[
             [{"type": "response.done", "response": {"status": "completed", "output": [tool]}}],
             [{"type": "response.audio.delta", "delta": "AAE="},
-             {"type": "response.audio_transcript.delta", "delta": "Откройте GitHub."},
+             {"type": "response.audio_transcript.delta", "delta": "Open GitHub."},
              {"type": "response.done", "response": {"status": "completed", "output": []}}],
         ])
         order = []
         audio = Mock()
         with patch("app.voice_live.web_tools.execute",
                    side_effect=lambda *args: order.append("execute") or "result"):
-            reply = voice.respond("ru", on_audio=audio, on_tool=lambda name: order.append(name))
+            reply = voice.respond(on_audio=audio, on_tool=lambda name: order.append(name))
         self.assertEqual(order, ["web_search", "execute"])
-        self.assertEqual(reply, "Откройте GitHub.")
+        self.assertEqual(reply, "Open GitHub.")
         audio.assert_called_once_with(b"\x00\x01")
         requests = [call.kwargs["response"] for call in voice.send.call_args_list
                     if call.args[0] == "response.create"]
         self.assertEqual(len(requests), 2)
         for request in requests:
             self.assertEqual(request["modalities"], ["text", "audio"])
-            self.assertEqual(request["voice"], {
-                "type": "azure-standard", "name": "en-US-Harper:MAI-Voice-2.1-Flash",
-                "style": "narrator",
-            })
-            self.assertIn("original spelling and script", request["instructions"])
-            self.assertIn(processor.tool_instructions(), request["instructions"])
-            self.assertNotIn(processor.LOCAL_SPEECH_RULES, request["instructions"])
+            self.assertNotIn("voice", request)  # the session's English voice
+        self.assertEqual([r["tool_choice"] for r in requests], ["auto", "auto"])
 
     def test_english_uses_azure_audio_and_transcript(self):
         voice = VoiceLive.__new__(VoiceLive)
@@ -56,7 +50,7 @@ class VoiceLiveTests(unittest.TestCase):
             {"type": "response.done", "response": {"status": "completed", "output": []}},
         ])
         out = Mock()
-        reply = voice.respond("en", on_audio=out, on_tool=Mock())
+        reply = voice.respond(on_audio=out, on_tool=Mock())
         self.assertEqual(reply, "Hello.")
         out.assert_called_once_with(b"\x00\x01")
         self.assertEqual(voice.send.call_args.kwargs["response"],
@@ -77,7 +71,7 @@ class VoiceLiveTests(unittest.TestCase):
             }}},
         ])
         with patch.dict("os.environ", {"LLM_MODEL": "gpt-6.1-sol"}):
-            voice.respond("en", on_audio=Mock(), on_tool=Mock())
+            voice.respond(on_audio=Mock(), on_tool=Mock())
         stt, llm, tts = (voice.metrics[name] for name in ("transcribe", "process", "tts"))
         self.assertEqual(stt["usage"], {"input_tokens": 35, "cached_tokens": 5, "output_tokens": 0})
         self.assertEqual(llm["usage"], {"input_tokens": 100, "cached_tokens": 20, "output_tokens": 8})

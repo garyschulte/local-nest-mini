@@ -20,10 +20,8 @@ network helper, because the router does the DNS redirection.
   down, the assistant falls back to the CPU `whisper-cli`. Decoding is greedy
   (`STT_BEAM_SIZE=1`, `STT_BEST_OF=1`); whisper-cli's default 5-wide beam
   search does five times the decoder work for no useful gain on short commands.
-- Speech on the CPU, run through `/usr/local/bin/fast-tts-python`: Piper
-  (onnxruntime) for English, Silero for Russian, and Pocket TTS (CPU torch
-  2.11.0+cpu, aarch64 wheel) as the English fallback. That wrapper preloads sentencepiece's
-  libgomp to avoid a glibc 2.31 static-TLS failure on aarch64.
+- Speech on the CPU: Piper (onnxruntime), run by `/usr/local/bin/fast-tts-python`
+  in its own environment. English only.
 
 ## Host prerequisites outside this project
 
@@ -198,9 +196,8 @@ mkdir -p data models/stt models/fast-tts proxy-config
 # stock models can loop or repeat words there. Writes models/stt/futo-base.en.bin.
 docker run --rm -v "$PWD:/repo" localhost/local-nest-mini:jetson \
   bash /repo/host/convert-futo-stt.sh base.en
-# TTS models: the Piper English voice (PIPER_VOICE, default en_GB-alba-medium),
-# Silero ru, and Pocket en as the fallback. The five Silero/Pocket files are
-# required; see "Which voice is answering" for optional extra voices.
+# TTS: the Piper voice (PIPER_VOICE, default en_GB-alba-medium), required; see
+# "Which voice is answering" for a separate skill voice.
 docker run --rm -v "$PWD:/repo" localhost/local-nest-mini:jetson \
   fast-tts-python -I /repo/host/download-fast-tts.py
 # mitmproxy state directory (the eMudhra signing chain ships with mitmproxy).
@@ -220,8 +217,6 @@ LLM_API=chat_completions
 LLM_REASONING_EFFORT=none
 LLM_STREAMING=0
 PLAYER_ENABLED=0
-ASSISTANT_LANG=en
-TTS_BACKEND=silero_pocket
 OUTPUT_MODE=native
 FAST_TTS_THREADS=3
 ```
@@ -541,7 +536,7 @@ Per voice turn, `gemma4:e4b` loaded and warm:
 | --- | --- | --- |
 | STT (3 s command) | ~0.67 s | ~0.2 s ffmpeg + warm GPU whisper-server |
 | LLM | ~1.9 s | ~0.5 s generation at ~18 tok/s; rest is Ollama overhead and history |
-| TTS | ~0.3 s | Piper, ~0.1 s per second of audio (Pocket: ~0.8–1.3) |
+| TTS | ~0.3 s | Piper, ~0.1 s per second of audio |
 
 STT was 8 s before the resident server; a cold `whisper-cuda` process spends
 ~1.7 s on CUDA context setup and ~2.3 s on first-run cuBLAS/kernel load, which
@@ -552,17 +547,15 @@ capability/latency trade-off. `gemma4:e2b-it-q8_0` is ~0.5 s faster per answer
 and noticeably less capable. `gemma4:26b` generates nearly as fast (15 tok/s)
 but needs ~17 GB of the shared 32 GB and has slow first-turn prefill.
 
-English speech is Piper (`en_GB-alba-medium`), measured on this board at about
-0.1 s per second of audio against 1.3 for Pocket TTS on the same sentences.
-Piper is a little flatter than Pocket. To go back to Pocket, set
-`FAST_TTS_ENGLISH=pocket` in `.env` and recreate `nest-assistant`. Pocket is
-also used automatically when the Piper voice files are missing; the monitor's
-`tts` engine says which one spoke. `PIPER_VOICE` picks another Piper voice
-(names as in `rhasspy/piper-voices`, e.g. `en_US-lessac-medium`); re-run the
-TTS model download after changing it.
+Speech is Piper (`en_GB-alba-medium`), measured on this board at about 0.1 s
+per second of audio; the torch-based engines tried earlier (Pocket TTS,
+OmniVoice) were 10 or more times slower here and have been removed. The
+monitor's `tts` engine names the voice that spoke. `PIPER_VOICE` picks another
+Piper voice (names as in `rhasspy/piper-voices`, e.g. `en_US-lessac-medium`);
+re-run the TTS model download after changing it. If the voice's files are
+missing the assistant can't speak, and `/health` reports `tts: false`.
 
-`FAST_TTS_THREADS` only affects Pocket and Silero: Pocket keeps about 2 cores
-busy regardless, so 6 gains ~3% over 2. Streaming the reply sentence by
+Streaming the reply sentence by
 sentence (`LLM_STREAMING=1`) cuts time-to-first-word further.
 
 ### Pushing speech to a speaker (Cast)
@@ -881,10 +874,9 @@ logged.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `SKILL_PITCH` | `3` | semitones; positive is higher, negative lower, `0` turns it off. Beyond about ±5 it starts to sound processed |
-| `SKILL_VOICE` | `alba` | a different voice for skills instead (combines with the pitch): a Piper voice name such as `en_GB-northern_english_male-medium`, or with Pocket a Pocket voice such as `marius` |
+| `SKILL_VOICE` | the default voice | a different Piper voice for skills instead (combines with the pitch), such as `en_US-lessac-medium` or `en_GB-northern_english_male-medium` |
 
-A Piper voice only works when Piper is the English engine, and a Pocket
-voice only with Pocket. Piper names can be written in any case
+Piper names can be written in any case
 (`EN_US-lessac-medium` works). To use another voice, fetch it with the TTS
 models (only missing files are downloaded). The download doesn't read `.env`,
 so pass the voice in:
@@ -896,9 +888,7 @@ docker run --rm -e SKILL_VOICE=en_US-lessac-medium -v "$PWD:/repo" localhost/loc
 
 A Piper `SKILL_VOICE` is fetched along with `PIPER_VOICE`.
 `PIPER_EXTRA_VOICES` (comma list, empty by default) chooses extra Piper voices
-to fetch, and `FAST_TTS_EXTRA_VOICES` (default `marius`) extra Pocket voices.
-The other Pocket voices include `javert`, `jean`, `fantine`, `cosette`,
-`eponine` and `azelma`. If a voice file is missing, skills quietly use the
+to fetch. If a skill voice's files are missing, skills quietly use the
 default voice. The task's `tts` engine in the monitor names the
 voice used.
 
@@ -1338,16 +1328,9 @@ to `https://`, which the monitor does not serve.
 
 ### Speech models fail to load
 
-`sentencepiece.libs/libgomp-...: cannot allocate memory in static TLS block` is
-an aarch64/glibc 2.31 problem, already worked around by the
-`/usr/local/bin/fast-tts-python` wrapper. If it appears, `FAST_TTS_PYTHON` is
-not pointing at that wrapper.
-
-`Speech models missing` means one of the five Silero/Pocket files is missing
-from `models/fast-tts`. Re-run the download from the repo root. A missing
-Piper voice is not an error: the worker logs `Piper voice ... is not installed`
-and speaks English with Pocket. A `SyntaxWarning: invalid escape
-sequence` from the Silero bundle at startup is harmless.
+`Piper voice ... missing` (or `is not installed`) means the default voice's
+`.onnx` or `.onnx.json` file isn't in `models/fast-tts`. Re-run the TTS model
+download from the repo root.
 
 ### Everything mounts empty
 

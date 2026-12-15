@@ -1,4 +1,4 @@
-"""Azure Voice Live input, Sol tools, and language-specific streaming output."""
+"""Azure Voice Live input, web search tools, and streaming output."""
 
 import base64
 import json
@@ -9,18 +9,9 @@ from urllib.parse import urlencode, urlsplit
 from . import processor, web_tools
 from .telemetry import combine_usage, voice_usage
 
-TOOL_LABELS = {
-    "web_search": {"en": "Searching the web.", "ru": "Ищу в интернете."},
-    "read_web_page": {"en": "Checking sources.", "ru": "Проверяю источники."},
-}
+# What the speaker says when a search starts, by tool name.
+TOOL_LABELS = web_tools.ANNOUNCEMENTS
 AZURE_VOICE = "en-US-AvaMultilingualNeural"
-RUSSIAN_VOICE = {
-    "type": "azure-standard",
-    "name": "en-US-Harper:MAI-Voice-2.1-Flash",
-    "style": "narrator",
-}
-MULTILINGUAL_SPEECH_RULES = """- Answer in the request's language. Keep foreign names, technical terms, and acronyms in their original spelling and script.
-- Write numbers as they should be spoken in the request's language."""
 
 
 def enabled():
@@ -37,10 +28,10 @@ def endpoint_url():
 
 
 class VoiceLive:
-    def __init__(self, lang, check):
+    def __init__(self, check):
         import websocket
 
-        self.lang, self.check = lang, check
+        self.check = check
         self.metrics = {}
         self.timeout = websocket.WebSocketTimeoutException
         self.tools = web_tools.definitions()
@@ -57,7 +48,7 @@ class VoiceLive:
                 "output_audio_format": "pcm16",
                 "input_audio_transcription": {
                     "model": "azure-speech",
-                    "language": {"en": "en-US", "ru": "ru-RU"}.get(lang, "en-US,ru-RU"),
+                    "language": "en-US",
                 },
                 "turn_detection": None,
                 "voice": {"type": "azure-standard", "name": AZURE_VOICE},
@@ -127,16 +118,10 @@ class VoiceLive:
                 case "conversation.item.input_audio_transcription.failed":
                     raise RuntimeError("Azure Voice Live transcription failed")
 
-    def respond(self, lang, *, on_audio, on_tool):
+    def respond(self, *, on_audio, on_tool):
         tools_left = processor.max_tool_calls() if self.tools else 0
         announced = False
         settings = {"modalities": ["text", "audio"]}
-        if lang == "ru":
-            instructions = processor.SYSTEM_PROMPT.replace(
-                processor.LOCAL_SPEECH_RULES, MULTILINGUAL_SPEECH_RULES)
-            if self.tools:
-                instructions += processor.tool_instructions()
-            settings.update(voice=RUSSIAN_VOICE, instructions=instructions)
         self.metrics = getattr(self, "metrics", {})
         entries = []
         started = time.monotonic()

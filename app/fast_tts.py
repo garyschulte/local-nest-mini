@@ -1,21 +1,22 @@
-"""Cancellable client for a resident Silero/Piper/Pocket worker in its own environment."""
+"""Cancellable client for a resident Piper speech worker in its own environment."""
 
 import json
 import os
 from pathlib import Path
 import queue
+import re
 import subprocess
 import threading
 import time
 
 
-ASSET_FILES = ("silero-v5_6_ru.pt", "pocket.yaml", "pocket-model.safetensors",
-               "pocket-tokenizer.model", "pocket-alba.safetensors")
-# Labels until the worker reports which engines it actually loaded.
-MODELS = {"ru": "Silero v5.6 / Xenia",
-          "en": (f"Piper / {os.environ.get('PIPER_VOICE', 'en_GB-alba-medium').strip()}"
-                 if os.environ.get("FAST_TTS_ENGLISH", "piper").strip().lower() == "piper"
-                 else "Pocket TTS 2M / Alba")}
+
+
+def piper_voice():
+    """PIPER_VOICE, spelled as its files are (en_US-..., however it was capitalised)."""
+    name = os.environ.get("PIPER_VOICE", "").strip() or "en_GB-alba-medium"
+    match = re.fullmatch(r"([A-Za-z]{2,3})_([A-Za-z]{2})-(.+)", name)
+    return f"{match[1].lower()}_{match[2].upper()}-{match[3]}" if match else name
 
 
 class FastTTS:
@@ -28,12 +29,13 @@ class FastTTS:
         self.responses = None
         self.engines = {}
 
-    def model(self, lang):
-        """The engine that speaks lang, as the running worker reported it."""
-        return self.engines.get(lang) or MODELS.get(lang, lang)
+    def model(self):
+        """The engine that speaks, as the running worker reported it."""
+        return self.engines.get("en") or f"Piper / {piper_voice()}"
 
     def available(self):
-        return self.python.is_file() and all((self.assets / name).is_file() for name in ASSET_FILES)
+        model = self.assets / f"piper-{piper_voice()}.onnx"
+        return self.python.is_file() and model.is_file() and Path(f"{model}.json").is_file()
 
     def _stop(self):
         proc, self.proc = self.proc, None
@@ -74,7 +76,7 @@ class FastTTS:
             return
         self._stop()
         if not self.available():
-            raise RuntimeError("Speech models missing; run bash host/setup-fast-tts.sh")
+            raise RuntimeError(f"Piper voice {piper_voice()} missing; run the TTS model download")
         channel = self.responses = queue.Queue()
         self.proc = subprocess.Popen(
             [str(self.python), "-I", str(self.worker), "--assets", str(self.assets),
@@ -92,7 +94,7 @@ class FastTTS:
         threading.Thread(target=read, args=(self.proc.stdout,), daemon=True).start()
         ready = self._receive(check, 60)
         if not ready.get("ready"):
-            raise RuntimeError("Speech model worker did not become ready")
+            raise RuntimeError(ready.get("error") or "Speech model worker did not become ready")
         self.engines = dict(ready.get("engines") or {})
 
     def _acquire(self, check):
@@ -110,12 +112,12 @@ class FastTTS:
         finally:
             self.lock.release()
 
-    def synthesize(self, text, lang, output, *, check=lambda: None, timeout=120, voice=None):
+    def synthesize(self, text, output, *, check=lambda: None, timeout=120, voice=None):
         self._acquire(check)
         try:
             check()
             self._start(check)
-            request = {"text": text, "lang": lang, "output": str(output)}
+            request = {"text": text, "output": str(output)}
             if voice:
                 request["voice"] = voice
             self.proc.stdin.write(json.dumps(request) + "\n")

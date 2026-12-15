@@ -13,11 +13,6 @@ if ! .venv/bin/python -I -c 'import mitmproxy, pychromecast' >/dev/null 2>&1; th
   .venv/bin/python -m pip install -r requirements.txt
 fi
 
-# Older installs linked this source using an absolute path in site-packages.
-if [[ -x models/omnivoice-env/bin/python && -d models/omnivoice-src ]]; then
-  models/omnivoice-env/bin/python -I host/link-omnivoice.py
-fi
-
 if [[ ! -s proxy-config/mitmproxy-ca.pem ]]; then
   (umask 077; .venv/bin/python -c 'import sys; from mitmproxy import certs; certs.CertStore.from_store(sys.argv[1], "mitmproxy", 2048)' proxy-config)
 fi

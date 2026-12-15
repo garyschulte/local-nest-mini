@@ -4,7 +4,7 @@
 #
 #   docker compose -f compose.jetson.yml up -d --build
 #
-# Settings (LLM_*, ASSISTANT_LANG, ...) come from .env in this directory.
+# Settings (LLM_*, PIPER_VOICE, ...) come from .env in this directory.
 # The Nest connects on 443/80; the proxy listens on 18445/18081. Redirect them
 # for the Nest only, on the Jetson host, matching its MAC (see docs/jetson.md):
 #   sudo iptables -t nat -A PREROUTING -m mac --mac-source $NEST_MAC -p tcp --dport 443 -j REDIRECT --to-ports 18445

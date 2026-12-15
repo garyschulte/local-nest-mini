@@ -32,7 +32,6 @@ export TTS_DIR="$PROJECT_DIR/data/tts"
 export PROXY_CONFIG="$PROJECT_DIR/proxy-config"
 export STT_MODEL="$PROJECT_DIR/models/stt/futo.bin"
 export WHISPER_BIN="$PROJECT_DIR/bin/whisper-cli"
-export TTS_BACKEND="${TTS_BACKEND:-silero_pocket}"
 export LISTEN_HOST=0.0.0.0
 export LISTEN_PORT=8099
 export ASSISTANT_URL="${ASSISTANT_URL:-http://127.0.0.1:8099}"
@@ -49,36 +48,12 @@ export MONITOR_PORT="${MONITOR_PORT:-53412}"
 
 if [[ "$ASSISTANT_ENABLED" == 1 ]]; then
   [[ -x "$WHISPER_BIN" ]] || { echo "missing Whisper binary" >&2; exit 1; }
-  [[ "$TTS_BACKEND" == omnivoice || "$TTS_BACKEND" == silero_pocket ]] || {
-    echo "unsupported TTS_BACKEND: $TTS_BACKEND (use silero_pocket or omnivoice)" >&2; exit 1;
+  fast_tts_python="${FAST_TTS_PYTHON:-$PROJECT_DIR/models/fast-tts-env/bin/python}"
+  [[ -x "$fast_tts_python" ]] || { echo 'run bash host/setup-fast-tts.sh'; exit 1; }
+  "$fast_tts_python" -I "$PROJECT_DIR/app/fast_tts_worker.py" \
+    --assets "${FAST_TTS_DIR:-$PROJECT_DIR/models/fast-tts}" --threads "${FAST_TTS_THREADS:-2}" --check || {
+    echo 'Piper voice unavailable; run bash host/setup-fast-tts.sh'; exit 1;
   }
-  if [[ "$TTS_BACKEND" == silero_pocket ]]; then
-    fast_tts_python="${FAST_TTS_PYTHON:-$PROJECT_DIR/models/fast-tts-env/bin/python}"
-    [[ -x "$fast_tts_python" ]] || { echo 'run bash host/setup-fast-tts.sh'; exit 1; }
-    "$fast_tts_python" -I "$PROJECT_DIR/app/fast_tts_worker.py" \
-      --assets "${FAST_TTS_DIR:-$PROJECT_DIR/models/fast-tts}" --threads "${FAST_TTS_THREADS:-2}" --check || {
-      echo 'Speech models unavailable; run bash host/setup-fast-tts.sh'; exit 1;
-    }
-  fi
-  if [[ "$TTS_BACKEND" == omnivoice ]]; then
-    omnivoice_python="${OMNIVOICE_PYTHON:-$PROJECT_DIR/models/omnivoice-env/bin/python}"
-    [[ -x "$omnivoice_python" ]] || {
-      echo "missing OmniVoice environment; run bash host/setup-omnivoice.sh" >&2; exit 1;
-    }
-    if ! "$omnivoice_python" -I -c 'import numpy, torch, torchaudio; from omnivoice import OmniVoice'; then
-      echo "OmniVoice dependencies are missing for the service account; run bash host/setup-omnivoice.sh" >&2
-      exit 1
-    fi
-    # The GPU path is optional: without it every reply uses the CPU.
-    gpu_bin="${OMNIVOICE_GPU_BIN:-$PROJECT_DIR/models/omnivoice-cpp-src/build-vulkan/omnivoice-tts}"
-    if [[ "${OMNIVOICE_GPU:-auto}" == off ]]; then
-      echo "OmniVoice GPU disabled; replies use the CPU"
-    elif [[ -x "$gpu_bin" ]] && grep -q Usage < <("$gpu_bin" --help 2>&1); then
-      echo "OmniVoice GPU available; used when more than ${OMNIVOICE_GPU_MIN_FREE_MIB:-1740} MiB VRAM is free"
-    else
-      echo "OmniVoice GPU build missing or not runnable; replies use the CPU (run host/setup-omnivoice-vulkan.sh)"
-    fi
-  fi
   [[ -s "$STT_MODEL" ]] || { echo "missing STT model: $STT_MODEL" >&2; exit 1; }
   "$WHISPER_BIN" --help >/dev/null 2>&1 || {
     echo "Whisper cannot start; check its shared-library dependencies" >&2; exit 1;

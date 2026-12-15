@@ -54,7 +54,6 @@ BLACKHOLE_HOSTS = tuple(part.strip().lower() for part in os.environ.get(
     'BLACKHOLE_HOSTS', '').split(',') if part.strip())
 ASSISTANT_URL = os.environ.get('ASSISTANT_URL', 'http://127.0.0.1:8099').rstrip('/')
 ASSISTANT_ENABLED = os.environ.get('ASSISTANT_ENABLED', '1').lower() in {'1', 'true', 'yes'}
-ASSISTANT_LANG = os.environ.get('ASSISTANT_LANG', 'auto')
 OUTPUT_MODE = os.environ.get('OUTPUT_MODE', 'cast').lower()
 ALLOW_GOOGLE_UPSTREAM = os.environ.get('ALLOW_GOOGLE_UPSTREAM', '0') == '1'
 S3_SERVER_PORT = int(os.environ.get('S3_SERVER_PORT', '18444'))
@@ -87,16 +86,6 @@ def local_asset(host, path, data_dir):
     if path in CAST_ASSETS:
         return Path(data_dir) / 'cast' / CAST_ASSETS[path], 'text/javascript'
     return None
-
-
-def _has_cyrillic(text):
-    return any('\u0400' <= char <= '\u04ff' for char in text)
-
-
-def _reply_lang(text):
-    if ASSISTANT_LANG != 'auto':
-        return ASSISTANT_LANG
-    return 'ru' if _has_cyrillic(text) else 'en'
 
 
 def capture_chunk(kind, flow_id):
@@ -171,14 +160,14 @@ def assistant_query(audio, flow_id, byte_count, segment_sizes, received=None):
         _assistant('/task/start', json.dumps(start).encode(), 'application/json')
     except Exception as exc:
         log('task_start_error', error=f'{type(exc).__name__}: {exc}', flow=flow_id)
-    text = _assistant(f'/transcribe?lang={ASSISTANT_LANG}', audio, 'application/octet-stream', task_id).get('text', '')
+    text = _assistant('/transcribe?lang=en', audio, 'application/octet-stream', task_id).get('text', '')
     query = strip_wake_word(text)
     if not query:
         log('local_wake_only', text=text, task_id=task_id)
         return None
     result = _assistant('/answer', json.dumps({
         'text': query,
-        'lang': _reply_lang(query),
+        'lang': 'en',
         'play': OUTPUT_MODE == 'cast',
         'task_id': task_id,
     }).encode(), 'application/json', task_id)

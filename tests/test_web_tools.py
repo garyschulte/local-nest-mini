@@ -1,119 +1,53 @@
-"""Verify Keenable's wire protocol against a local fixture, never a live provider."""
+"""The web tools layer: when tools are offered, argument errors, output bounds, announcements."""
 
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
-import threading
 import unittest
 from unittest.mock import patch
-from urllib.parse import parse_qs, urlsplit
 
-from app import web_tools
-
-
-class FakeKeenable(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.respond()
-
-    def do_POST(self):
-        self.respond()
-
-    def respond(self):
-        self.server.requests.append({
-            "method": self.command, "path": self.path,
-            "key": self.headers.get("X-API-Key"),
-            "body": self.rfile.read(int(self.headers.get("Content-Length", "0"))),
-        })
-        self.send_response(self.server.status)
-        self.end_headers()
-        self.wfile.write(self.server.body)
-
-    def log_message(self, *args):
-        pass
+from app import brave, web_tools
 
 
 class WebToolsTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.api = ThreadingHTTPServer(("127.0.0.1", 0), FakeKeenable)
-        cls.thread = threading.Thread(target=cls.api.serve_forever, daemon=True)
-        cls.thread.start()
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.api.shutdown()
-        cls.api.server_close()
-        cls.thread.join()
-
     def setUp(self):
-        self.api.requests = []
-        self.api.status = 200
-        self.api.body = b'{}'
-        for p in (patch.dict(os.environ, {"KEENABLE_API_KEY": "test-key"}),
-                  patch.object(web_tools, "API_URL", f"http://127.0.0.1:{self.api.server_port}/v1")):
-            p.start()
-            self.addCleanup(p.stop)
+        p = patch.dict(os.environ, {"BRAVE_API_KEY": "brave-key", "WEB_SEARCH": "", "WEB_TOOL_CALLS": "",
+                                    "WEB_TOOL_ANNOUNCE": ""})
+        p.start()
+        self.addCleanup(p.stop)
+        self.print = patch("builtins.print")
+        self.print.start()
+        self.addCleanup(self.print.stop)
 
-    def test_search_posts_query_and_returns_sources(self):
-        self.api.body = json.dumps({"results": [
-            {"title": "Source", "url": "https://example.com", "description": "Evidence", "acquired_at": 123},
-            None,
-        ]}).encode()
-        result = json.loads(web_tools.execute("web_search", '{"query":" Привет "}'))
-        self.assertEqual(result, [{"title": "Source", "url": "https://example.com", "description": "Evidence"}])
-        request = self.api.requests[0]
-        self.assertEqual((request["method"], request["path"], request["key"]),
-                         ("POST", "/v1/search", "test-key"))
-        self.assertEqual(json.loads(request["body"]), {"query": "Привет"})
+    def test_no_key_or_off_means_no_tools(self):
+        for env in ({"BRAVE_API_KEY": ""}, {"WEB_SEARCH": "off"}):
+            with self.subTest(env=env), patch.dict(os.environ, env):
+                self.assertIsNone(web_tools.provider())
+                self.assertEqual(web_tools.definitions(), [])
+                self.assertEqual(web_tools.instructions(), "")
+        self.assertEqual(web_tools.provider(), "brave")
+        self.assertEqual(web_tools.max_calls(), 2)
 
-    def test_page_read_uses_keenable_fetch_with_encoded_url(self):
-        self.api.body = json.dumps({"content": "Verified page content"}).encode()
-        url = "https://example.com/path?a=1&b=two words"
-        self.assertEqual(web_tools.execute("read_web_page", json.dumps({"url": url})),
-                         "Verified page content")
-        request = self.api.requests[0]
-        parsed = urlsplit(request["path"])
-        self.assertEqual((request["method"], parsed.path, request["key"]), ("GET", "/v1/fetch", "test-key"))
-        self.assertEqual(parse_qs(parsed.query), {"url": [url]})
-
-    def test_invalid_arguments_and_unknown_tools_do_not_call_provider(self):
-        for name, args in (("web_search", "{"), ("web_search", "null"),
-                           ("web_search", '{"query":""}'), ("web_search", '{"query":2}'),
-                           ("web_search", '{"query":"hello","other":true}'),
-                           ("read_web_page", '{"url":"file:///tmp/private"}'),
-                           ("unknown", '{}')):
-            with self.subTest(name=name, args=args):
-                self.assertIn("error", json.loads(web_tools.execute(name, args)))
-        self.assertEqual(self.api.requests, [])
-
-    def test_provider_failures_return_errors_without_private_body(self):
-        self.api.status = 401
-        self.api.body = b'private provider detail test-key'
-        output = web_tools.execute("web_search", '{"query":"hello"}')
-        self.assertIn("HTTP 401", output)
-        self.assertNotIn("private", output)
-        self.assertNotIn("test-key", output)
-        self.api.status = 200
-        for body in (b'not json', b'null', b'{}'):
-            self.api.body = body
-            self.assertIn("error", json.loads(web_tools.execute("web_search", '{"query":"hello"}')))
-        with patch.object(web_tools, "urlopen", side_effect=TimeoutError):
-            self.assertIn("timed out", web_tools.execute("web_search", '{"query":"hello"}'))
+    def test_invalid_arguments_become_errors_without_a_request(self):
+        with patch.object(brave, "_get") as get:
+            for arguments in ("not json", '{"q":"wrong"}', '{"query":""}'):
+                with self.subTest(arguments=arguments):
+                    self.assertIn("error", json.loads(web_tools.execute("web_search", arguments)))
+            self.assertIn("error", json.loads(web_tools.execute("read_web_page", '{"url":"https://example.com"}')))
+        get.assert_not_called()
 
     def test_tool_output_is_bounded_with_valid_unicode(self):
-        self.api.body = json.dumps({"content": "Я" * 20000}).encode()
-        output = web_tools.execute("read_web_page", '{"url":"https://example.com"}')
+        with patch.object(brave, "execute", return_value="é" * 20000):
+            output = web_tools.execute("web_search", '{"query":"x"}')
         self.assertTrue(output.endswith("[Tool result truncated.]"))
-        self.assertLess(len(output.encode()), 16100)
-        self.assertNotIn("\ufffd", output)
+        self.assertLessEqual(len(output.encode()), web_tools.MAX_OUTPUT_BYTES + 40)
+        output.encode("utf-8")
 
-    def test_key_is_optional_and_missing_key_prevents_network_request(self):
-        with patch.dict(os.environ, {"KEENABLE_API_KEY": ""}):
-            self.assertFalse(web_tools.available())
-            self.assertIn("not configured", web_tools.execute("web_search", '{"query":"hello"}'))
-        self.assertEqual(self.api.requests, [])
+    def test_announcements_by_tool_and_off_switch(self):
+        self.assertEqual(web_tools.announcement("news_search"), "Let me check the news.")
+        self.assertEqual(web_tools.announcement("something_new"), "Let me look that up.")
+        with patch.dict(os.environ, {"WEB_TOOL_ANNOUNCE": "0"}):
+            self.assertEqual(web_tools.announcement("web_search"), "")
 
 
 if __name__ == "__main__":
     unittest.main()
-

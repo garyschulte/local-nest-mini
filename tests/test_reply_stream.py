@@ -13,7 +13,6 @@ from urllib.request import Request, urlopen
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from app.omnivoice_stream import stream_lines, NativeStreamError
 from app.reply_stream import ReplyStreams
 from app.sentences import LineBuffer
 from app.tasks import TaskStore, TaskCancelled
@@ -23,11 +22,11 @@ class LineTests(unittest.TestCase):
     def test_newlines_are_incremental_and_punctuation_is_fallback(self):
         lines = []
         buffer = LineBuffer(lines.append)
-        for text in ("Hello.", "\n\nТемпература три", " градуса!\r", "\n", "Value 3.", "14 is fine. Why?!", " Last part"):
+        for text in ("Hello.", "\n\nThe temperature is three", " degrees!\r", "\n", "Value 3.", "14 is fine. Why?!", " Last part"):
             buffer.feed(text)
-        self.assertEqual(lines, ["Hello.", "Температура три градуса!", "Value 3.14 is fine.", "Why?!"])
+        self.assertEqual(lines, ["Hello.", "The temperature is three degrees!", "Value 3.14 is fine.", "Why?!"])
         buffer.finish()
-        self.assertEqual(lines, ["Hello.", "Температура три градуса!", "Value 3.14 is fine.", "Why?!", "Last part"])
+        self.assertEqual(lines, ["Hello.", "The temperature is three degrees!", "Value 3.14 is fine.", "Why?!", "Last part"])
 
 
 class ReplyStreamTests(unittest.TestCase):
@@ -232,76 +231,6 @@ class ReplyStreamTests(unittest.TestCase):
                 http.shutdown()
                 http.server_close()
                 worker.join()
-
-
-class NativeLineStreamTests(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
-        self.store = TaskStore()
-        self.task = self.store.create()
-
-    def test_native_line_audio_is_available_before_text_eof(self):
-        # A fixture imitates native live-size WAV headers, including a bare
-        # RIFF in PCM, to verify framing without loading a model or device.
-        script = r'''
-import sys,struct
-h=struct.pack('<4sI4s4sIHHIIHH4sI',b'RIFF',0x7fffffff,b'WAVE',b'fmt ',16,1,1,24000,48000,2,16,b'data',0x7fffffff)
-for line in sys.stdin:
- sys.stdout.buffer.write(h+b'RIFF'+b'\0\0'*100)
- sys.stdout.buffer.flush()
-'''
-        gate = threading.Event()
-        sent = []
-        def next_line(stop=None):
-            if len(sent) < 2:
-                line = ["First.", "Second!"][len(sent)]
-                sent.append(line)
-                return line
-            while not gate.wait(.01):
-                if stop and stop():
-                    return None
-            return None
-        generator = stream_lines([sys.executable, '-u', '-c', script], next_line,
-                                 store=self.store, task_id=self.task['id'], output_dir=self.root)
-        try:
-            first, path = next(generator)
-            self.assertEqual(first, 'First.')
-            self.assertFalse(gate.is_set())
-            with wave.open(str(path)) as audio:
-                self.assertEqual(audio.getframerate(), 24000)
-                self.assertEqual(audio.readframes(2), b'RIFF')
-            gate.set()
-            remaining = list(generator)
-            self.assertEqual([text for text, path in remaining], ['Second!'])
-        finally:
-            gate.set()
-            generator.close()
-
-    def test_gpu_stream_failure_retains_only_unsynthesized_lines_for_fallback(self):
-        with patch.dict(os.environ, {"DATA_DIR": str(self.root)}):
-            from app import server
-        source = iter(['First.', 'Second.', 'Third.', None])
-        path = self.root / 'first.wav'
-        path.write_bytes(b'RIFF')
-        def native(command, next_line, **kwargs):
-            self.assertIn('--stream-by-line', command)
-            self.assertEqual(next_line(), 'First.')
-            self.assertEqual(next_line(), 'Second.')
-            yield 'First.', path
-            raise NativeStreamError('device lost', ['Second.'])
-        with patch.object(server, 'TASKS', self.store), \
-             patch.object(server, 'TTS_BACKEND', 'omnivoice'), \
-             patch.object(server, '_omnivoice_gpu_ready', return_value=True), \
-             patch.object(server, '_gpu_free_vram_mib', return_value=3000), \
-             patch.object(server, '_native_line_streaming', return_value=True), \
-             patch.object(server, 'stream_lines', side_effect=native), \
-             patch.object(server, 'synthesize', return_value=path) as synthesize:
-            result = list(server.synthesize_lines(lambda stop=None: next(source), 'en', self.task['id']))
-        self.assertEqual([text for text, path in result], ['First.', 'Second.', 'Third.'])
-        self.assertEqual([c.args[0] for c in synthesize.call_args_list], ['Second.', 'Third.'])
-        self.assertTrue(all(c.kwargs['cpu_only_reason'] == 'device lost' for c in synthesize.call_args_list))
 
 
 if __name__ == '__main__':

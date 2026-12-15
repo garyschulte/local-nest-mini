@@ -21,7 +21,7 @@ class TranscriptionTests(unittest.TestCase):
 
     def test_vulkan_failure_retries_with_cpu_and_same_audio_context(self):
         gpu = subprocess.CompletedProcess([], 1, b"", b"GPU unavailable")
-        cpu = subprocess.CompletedProcess([], 0, "Привет.\n".encode(), b"")
+        cpu = subprocess.CompletedProcess([], 0, b"Hello.\n", b"")
         with tempfile.TemporaryDirectory() as temp:
             model = Path(temp) / "model.bin"
             model.touch()
@@ -29,7 +29,7 @@ class TranscriptionTests(unittest.TestCase):
                  patch.object(server, "WHISPER_GPU_BIN", "whisper-vulkan"), \
                  patch.object(server, "_prepare_audio", side_effect=self.prepare_wav), \
                  patch.object(server, "_run", side_effect=[gpu, cpu]) as run:
-                self.assertEqual(server.transcribe_audio(Path("source"), "ru"), "Привет.")
+                self.assertEqual(server.transcribe_audio(Path("source"), "en"), "Hello.")
         gpu_call, cpu_call = run.call_args_list
         self.assertEqual(gpu_call.args[0][0], "whisper-vulkan")
         self.assertEqual(cpu_call.args[0][0], server.WHISPER_BIN)

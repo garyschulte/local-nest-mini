@@ -138,7 +138,6 @@ pre{margin:0;padding:4px 20px 16px;color:var(--muted);font:12.5px/1.55 ui-monosp
 <script>
 const $=id=>document.getElementById(id);
 function icon(name,cls=""){return `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="icons.svg#${name}"></use></svg>`}
-const LANG={en:"English",ru:"Russian"};
 const state={paused:false,silenced:null,switching:false,showAll:false,open:new Set(),last:{},tasks:[],recording:null,starting:null,uploading:null,playing:null,messages:new Map()};
 const historyState={tasks:[],open:new Set(),next:null,loading:false,error:"",visibleKey:""};
 const player=new Audio();
@@ -191,7 +190,7 @@ function steps(task,archived=false){
   const defs=[
     ["received",test?"mic":"cast",test?"Recording received":"Received input from Nest",test?"Uploading recording…":"Receiving input from Nest…",test?"Recording":"Waiting for Nest"],
     ["transcribe","text-align-start",tr.text?`Transcribed input: ${q(tr.text,archived)}`:"Heard nothing","Transcribing…","Transcribe"],
-    ["process","sparkles",`Generated response: ${q(pr.response,archived)} in ${esc(LANG[pr.lang]||pr.lang||"auto")}`,"Generating response…","Generate response"],
+    ["process","sparkles",`Generated response: ${q(pr.response,archived)}`,"Generating response…","Generate response"],
     ["tts","audio-lines",tts.engine?`Converted to audio with ${esc(tts.engine)}`:"Converted to audio",tts.engine?`Converting to audio with ${esc(tts.engine)}…`:"Converting to audio…","Convert to audio"],
     ["output",test?"volume-2":"cast",test?(out.transport==="browser"?"Played in browser":"Cast to Nest"):out.result?"Closed quietly, nothing to say":"Spoken via Nest",test?"Casting to Nest…":"Sending to Nest…",test?"Playback":"Speak via Nest"],
   ];

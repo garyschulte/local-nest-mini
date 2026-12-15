@@ -15,21 +15,18 @@ from types import SimpleNamespace
 import urllib.request
 import uuid
 import wave
-from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from .monitor import start_monitor
-from .fast_tts import FastTTS, MODELS as FAST_TTS_MODELS
+from .fast_tts import FastTTS
 from .live_turn import LiveTurns
-from .omnivoice_tts import MODEL as OMNIVOICE_MODEL_NAME
 from .player import PLAYER, player_for
 from . import processor
 from .processor import history_state, remember_speaker, reset_history, respond, streaming_enabled
 from . import clock, commands, help_topics, music, news, skills, timers, volume, weather  # noqa: F401  (they register skills)
 from .reply_stream import ReplyStreams
-from .omnivoice_stream import NativeStreamError, stream_lines
 from .tasks import TASKS, TaskCancelled
 from .telemetry import ProcessPeak
 from .test_pipeline import TestPipeline
@@ -51,33 +48,11 @@ WHISPER_SERVER_TIMEOUT = float(os.environ.get("WHISPER_SERVER_TIMEOUT", "30"))
 STT_BEAM_SIZE = int(os.environ.get("STT_BEAM_SIZE", "1"))
 STT_BEST_OF = int(os.environ.get("STT_BEST_OF", "1"))
 PROJECT_DIR = Path(__file__).resolve().parent.parent
-TTS_BACKEND = os.environ.get("TTS_BACKEND", "silero_pocket").lower()
 FAST_TTS = FastTTS(
     os.environ.get("FAST_TTS_PYTHON", str(PROJECT_DIR / "models/fast-tts-env/bin/python")),
     os.environ.get("FAST_TTS_DIR", str(PROJECT_DIR / "models/fast-tts")),
     threads=int(os.environ.get("FAST_TTS_THREADS", "2")))
 atexit.register(FAST_TTS.close)
-OMNIVOICE_PYTHON = Path(os.environ.get("OMNIVOICE_PYTHON", str(PROJECT_DIR / "models/omnivoice-env/bin/python")))
-OMNIVOICE_DIR = Path(os.environ.get("OMNIVOICE_DIR", str(PROJECT_DIR / "models/omnivoice")))
-OMNIVOICE_REFERENCE = Path(os.environ.get("OMNIVOICE_REFERENCE", str(PROJECT_DIR / "models/omnivoice-voices/laylo-en.wav")))
-OMNIVOICE_THREADS = int(os.environ.get("OMNIVOICE_THREADS", "6"))
-# CPU fallback steps match the GPU setting by default (closest equivalent setup).
-OMNIVOICE_STEPS_EN = int(os.environ.get("OMNIVOICE_STEPS_EN", "24"))
-OMNIVOICE_STEPS_RU = int(os.environ.get("OMNIVOICE_STEPS_RU", "24"))
-# GPU path: omnivoice.cpp on Vulkan, used per reply when enough VRAM is free.
-OMNIVOICE_GPU = os.environ.get("OMNIVOICE_GPU", "auto").lower()  # auto | off
-OMNIVOICE_GPU_BIN = Path(os.environ.get(
-    "OMNIVOICE_GPU_BIN", str(PROJECT_DIR / "models/omnivoice-cpp-src/build-vulkan/omnivoice-tts")))
-OMNIVOICE_GGUF_DIR = Path(os.environ.get("OMNIVOICE_GGUF_DIR", str(PROJECT_DIR / "models/omnivoice-cpp-gguf")))
-OMNIVOICE_GPU_MODEL = Path(os.environ.get("OMNIVOICE_GPU_MODEL", str(OMNIVOICE_GGUF_DIR / "omnivoice-base-Q8_0.gguf")))
-OMNIVOICE_GPU_CODEC = Path(os.environ.get(
-    "OMNIVOICE_GPU_CODEC", str(OMNIVOICE_GGUF_DIR / "omnivoice-tokenizer-F32.gguf")))
-OMNIVOICE_GPU_DEVICE = os.environ.get("OMNIVOICE_GPU_DEVICE", "Vulkan0")
-OMNIVOICE_GPU_STEPS = int(os.environ.get("OMNIVOICE_GPU_STEPS", "24"))
-# Q8_0 peaked at 1.3-1.6 GiB of VRAM in benchmarks; require more than 1.7 GiB free.
-OMNIVOICE_GPU_MIN_FREE_MIB = float(os.environ.get("OMNIVOICE_GPU_MIN_FREE_MIB", "1740"))  # 1.7 GiB
-DRM_ROOT = Path("/sys/class/drm")
-OMNIVOICE_LOCK = threading.Lock()
 PC_IP = os.environ.get("PC_IP", "127.0.0.1")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", f"http://{PC_IP}/tts").rstrip("/")
 LISTEN_HOST = os.environ.get("LISTEN_HOST", "127.0.0.1")
@@ -236,9 +211,7 @@ def transcribe_audio(source: Path, lang: str = "auto", task_id: str | None = Non
         _prepare_audio(source, wav, task_id)
         duration = _audio_duration(wav, task_id)
         audio_ctx = min(1500, max(64, math.ceil(duration * 50) + 64)) if duration else 1500
-        lang = (lang or "auto").lower()
-        if lang not in {"auto", "en", "ru"}:
-            raise ValueError("lang must be auto, en, or ru")
+        lang = _english(lang)
         if WHISPER_SERVER_URL:
             text = _transcribe_server(wav, lang, audio_ctx, task_id)
             if text is not None:
@@ -279,44 +252,15 @@ def transcribe_audio(source: Path, lang: str = "auto", task_id: str | None = Non
         return text or ""
 
 
-def _has_cyrillic(text):
-    return any("\u0400" <= char <= "\u04ff" for char in text)
+def _english(lang):
+    """The assistant only speaks English: "en", an English locale, "auto" or nothing."""
+    lang = str(lang or "en").strip().lower()
+    if lang in {"auto", "en"} or lang.startswith("en-"):
+        return "en"
+    raise ValueError("Only English is supported")
 
 
-def _omnivoice_ready():
-    return OMNIVOICE_PYTHON.is_file() and OMNIVOICE_REFERENCE.is_file() and all(
-        (OMNIVOICE_DIR / name).is_file() for name in (
-            "config.json", "model.safetensors", "tokenizer.json", "tokenizer_config.json",
-            "audio_tokenizer/config.json", "audio_tokenizer/model.safetensors",
-            "audio_tokenizer/preprocessor_config.json"))
-
-
-def _omnivoice_gpu_ready():
-    return (OMNIVOICE_GPU != "off" and os.access(OMNIVOICE_GPU_BIN, os.X_OK)
-            and OMNIVOICE_GPU_MODEL.is_file() and OMNIVOICE_GPU_CODEC.is_file()
-            and OMNIVOICE_REFERENCE.is_file())
-
-
-def _gpu_free_vram_mib(root=None):
-    """Free VRAM of the GPU with the most VRAM (the discrete card), from amdgpu sysfs.
-
-    Two small file reads (~50 µs). None when no card reports VRAM.
-    """
-    best = None
-    for card in Path(root or DRM_ROOT).glob("card*"):
-        if not card.name[4:].isdigit():
-            continue  # connector entries such as card1-DP-1
-        try:
-            total = int((card / "device/mem_info_vram_total").read_text())
-            used = int((card / "device/mem_info_vram_used").read_text())
-        except (OSError, ValueError):
-            continue
-        if best is None or total > best[0]:
-            best = (total, used)
-    return None if best is None else (best[0] - best[1]) / 1048576
-
-
-# OmniVoice's non-verbal tags, plus any other bracketed ASCII markup an LLM may emit.
+# Bracketed ASCII markup an LLM may emit ([laughter], [sigh]); never spoken.
 SOUND_TAG = re.compile(r"\s*\[[A-Za-z][A-Za-z0-9_-]*\]")
 
 
@@ -324,97 +268,6 @@ def _strip_sound_tags(text):
     text = SOUND_TAG.sub(" ", text)
     text = re.sub(r"\s+([,.!?;:…])", r"\1", text)
     return re.sub(r"\s{2,}", " ", text).strip()
-
-
-def _synthesize_omnivoice_gpu(text, lang, output, task_id, free_mib):
-    """Run omnivoice.cpp on Vulkan; return its metrics or raise."""
-    from .omnivoice_tts import REFERENCE_TEXT
-    reference_rvq = OMNIVOICE_REFERENCE.with_suffix(".rvq")
-    memory = {}
-    with tempfile.TemporaryDirectory(prefix="omnivoice-gpu-") as temp:
-        ref_text = Path(temp) / "reference.txt"
-        ref_text.write_text(REFERENCE_TEXT)
-        reference = (["--ref-rvq", reference_rvq] if reference_rvq.is_file()
-                     else ["--ref-wav", OMNIVOICE_REFERENCE])
-        started = time.monotonic()
-        result = _run([
-            OMNIVOICE_GPU_BIN, "--device", OMNIVOICE_GPU_DEVICE,
-            "--model", OMNIVOICE_GPU_MODEL, "--codec", OMNIVOICE_GPU_CODEC,
-            "--lang", lang, *reference, "--ref-text", ref_text,
-            "--seed", "1234", "--steps", OMNIVOICE_GPU_STEPS, "-o", output,
-        ], timeout=120, stdin=text.encode(), task_id=task_id, memory=memory, gpu=True)
-        wall = time.monotonic() - started
-    log = (result.stdout + result.stderr).decode(errors="replace")
-    if result.returncode or not output.is_file() or output.stat().st_size <= 44:
-        raise RuntimeError(log.strip()[-2000:] or "OmniVoice GPU generation failed")
-    synth = re.search(r"\[Perf\] Total ([\d.]+) ms", log)
-    audio = re.findall(r"Post-proc: .*\(([\d.]+)s at", log)
-    generation = float(synth.group(1)) / 1000 if synth else wall
-    audio_seconds = sum(float(value) for value in audio)
-    return dict(backend="omnivoice-vulkan", engine="omnivoice.cpp / Vulkan", device=OMNIVOICE_GPU_DEVICE,
-                precision="Q8_0 transformer / F32 codec", language=lang, steps=OMNIVOICE_GPU_STEPS,
-                load_seconds=round(wall - generation, 3), generation_seconds=round(generation, 3),
-                audio_seconds=round(audio_seconds, 3),
-                rtf=round(generation / audio_seconds, 3) if audio_seconds else None,
-                vram_free_mib=round(free_mib), **memory)
-
-
-def _synthesize_omnivoice(text, lang, output, task_id, cpu_only_reason=None):
-    if not _omnivoice_ready():
-        raise RuntimeError("OmniVoice environment, model or voice reference missing; run host/setup-omnivoice.sh")
-    text = _strip_sound_tags(text)
-    if not text:
-        raise ValueError("text must contain speech, not only sound tags")
-    if task_id:
-        TASKS.start(task_id, "tts", engine="OmniVoice")
-    while not OMNIVOICE_LOCK.acquire(timeout=.2):
-        TASKS.check(task_id)
-    try:
-        TASKS.check(task_id)
-        # Probe VRAM after the lock, right before running: a game may have started meanwhile.
-        gpu_ready = not cpu_only_reason and _omnivoice_gpu_ready()
-        free = _gpu_free_vram_mib() if gpu_ready else None
-        if not gpu_ready:
-            cpu_reason = cpu_only_reason or "GPU disabled or not set up"
-        elif free is None:
-            cpu_reason = "no VRAM information"
-        else:
-            cpu_reason = f"{free:.0f} MiB VRAM free, need more than {OMNIVOICE_GPU_MIN_FREE_MIB:.0f}"
-        if free is not None and free > OMNIVOICE_GPU_MIN_FREE_MIB:
-            if task_id:
-                TASKS.start(task_id, "tts", engine="OmniVoice GPU (Vulkan)")
-            try:
-                report = _synthesize_omnivoice_gpu(text, lang, output, task_id, free)
-                if task_id:
-                    TASKS.start(task_id, "tts", metrics=report)
-                return output
-            except TaskCancelled:
-                raise
-            except Exception as exc:
-                output.unlink(missing_ok=True)
-                cpu_reason = f"GPU failed: {str(exc).strip().splitlines()[-1] if str(exc).strip() else type(exc).__name__}"
-                print(json.dumps({"kind": "omnivoice_gpu_failed", "error": str(exc)[-2000:]}), flush=True)
-        if task_id:
-            TASKS.start(task_id, "tts", engine="OmniVoice CPU", cpu_reason=cpu_reason)
-        result = _run([
-            OMNIVOICE_PYTHON, Path(__file__).with_name("omnivoice_tts.py"),
-            "--model-dir", OMNIVOICE_DIR, "--reference", OMNIVOICE_REFERENCE,
-            "--text", text, "--output", output, "--lang", lang,
-            "--threads", OMNIVOICE_THREADS,
-            "--steps", OMNIVOICE_STEPS_RU if lang == "ru" else OMNIVOICE_STEPS_EN,
-        ], timeout=600, task_id=task_id)
-        if result.returncode or not output.is_file():
-            detail = result.stderr.decode(errors="replace").strip()[-4000:]
-            raise RuntimeError(detail or "OmniVoice generation failed")
-        report = json.loads(result.stdout.decode().strip().splitlines()[-1])
-        if task_id:
-            TASKS.start(task_id, "tts", metrics=report)
-        return output
-    except BaseException:
-        output.unlink(missing_ok=True)
-        raise
-    finally:
-        OMNIVOICE_LOCK.release()
 
 
 def pitch_filter(semitones: float, rate: int) -> str:
@@ -442,39 +295,28 @@ def shift_pitch(path: Path, semitones: float, task_id=None) -> None:
         shifted.unlink(missing_ok=True)
 
 
-def synthesize(text: str, lang: str = "en", task_id: str | None = None, *, cpu_only_reason=None) -> Path:
+def synthesize(text: str, lang: str = "en", task_id: str | None = None) -> Path:
     text = text.strip()
     if not text:
         raise ValueError("text must not be empty")
     if len(text) > 2000:
         raise ValueError("text is too long (max 2000 characters)")
-    lang = (lang or "en").lower()
-    if lang == "auto":
-        lang = "ru" if _has_cyrillic(text) else "en"
-    if lang not in {"en", "ru"}:
-        raise ValueError("lang must be en or ru")
+    lang = _english(lang)
     output = TTS_DIR / f"reply-{uuid.uuid4().hex}.wav"
     started = time.monotonic()
-    if TTS_BACKEND == "silero_pocket":
-        text = _strip_sound_tags(text)
-        if not text:
-            raise ValueError("text must contain speech, not only sound tags")
-        TASKS.check(task_id)
-        if task_id:
-            TASKS.start(task_id, "tts", engine=FAST_TTS.model(lang))
-        report = FAST_TTS.synthesize(text, lang, output, check=lambda: TASKS.check(task_id),
-                                     voice=skills.voice_for(task_id) if lang == "en" else None)
-        semitones = skills.pitch_for(task_id)
-        if semitones:
-            shift_pitch(output, semitones, task_id)
-        if task_id:
-            TASKS.start(task_id, "tts", engine=report["engine"], metrics=report)
-    elif TTS_BACKEND != "omnivoice":
-        raise RuntimeError(f"Unknown TTS_BACKEND: {TTS_BACKEND}")
-    elif cpu_only_reason:
-        _synthesize_omnivoice(text, lang, output, task_id, cpu_only_reason)
-    else:
-        _synthesize_omnivoice(text, lang, output, task_id)
+    text = _strip_sound_tags(text)
+    if not text:
+        raise ValueError("text must contain speech, not only sound tags")
+    TASKS.check(task_id)
+    if task_id:
+        TASKS.start(task_id, "tts", engine=FAST_TTS.model())
+    report = FAST_TTS.synthesize(text, output, check=lambda: TASKS.check(task_id),
+                                 voice=skills.voice_for(task_id))
+    semitones = skills.pitch_for(task_id)
+    if semitones:
+        shift_pitch(output, semitones, task_id)
+    if task_id:
+        TASKS.start(task_id, "tts", engine=report["engine"], metrics=report)
     output.chmod(0o644)
     if task_id:
         detail = TASKS.detail(task_id, "tts")
@@ -509,72 +351,13 @@ def transcode_ogg(source: Path, task_id: str | None = None) -> Path:
     return output
 
 
-@lru_cache(maxsize=4)
-def _native_line_streaming(binary):
-    try:
-        result = subprocess.run([str(binary), "--help"], capture_output=True, timeout=5)
-        return b"--stream-by-line" in result.stdout + result.stderr
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-
-
 def synthesize_lines(next_line, lang, task_id):
-    """Synthesize each incoming sentence with resident models or the legacy GPU path."""
-    from .omnivoice_tts import REFERENCE_TEXT
-    pending = []
-    cpu_reason = None
-    def speech_line(extra_stop=None):
-        while True:
-            line = next_line(extra_stop)
-            if line is None:
-                return None
-            text = _strip_sound_tags(line)
-            if text:
-                return text
-    if TTS_BACKEND == "silero_pocket":
-        while (text := speech_line()) is not None:
+    """Synthesize each incoming sentence as it arrives."""
+    while (line := next_line()) is not None:
+        text = _strip_sound_tags(line)
+        if text:
             TASKS.check(task_id)
             yield text, synthesize(text, lang, task_id)
-        return
-    while not OMNIVOICE_LOCK.acquire(timeout=.1):
-        TASKS.check(task_id)
-    try:
-        TASKS.check(task_id)
-        free = _gpu_free_vram_mib() if _omnivoice_gpu_ready() else None
-        if (free is not None and free > OMNIVOICE_GPU_MIN_FREE_MIB
-                and _native_line_streaming(str(OMNIVOICE_GPU_BIN))):
-            reference_rvq = OMNIVOICE_REFERENCE.with_suffix(".rvq")
-            reference = (["--ref-rvq", reference_rvq] if reference_rvq.is_file()
-                         else ["--ref-wav", OMNIVOICE_REFERENCE])
-            with tempfile.TemporaryDirectory(prefix="omnivoice-stream-") as temp:
-                ref_text = Path(temp) / "reference.txt"
-                ref_text.write_text(REFERENCE_TEXT)
-                command = [OMNIVOICE_GPU_BIN, "--device", OMNIVOICE_GPU_DEVICE,
-                           "--model", OMNIVOICE_GPU_MODEL, "--codec", OMNIVOICE_GPU_CODEC,
-                           "--lang", lang if lang != "auto" else "none", *reference,
-                           "--ref-text", ref_text, "--seed", "1234", "--steps", OMNIVOICE_GPU_STEPS,
-                           "--stream-by-line", "--format", "wav16", "-o", "-"]
-                TASKS.start(task_id, "tts", engine="OmniVoice GPU (native line stream)",
-                            vram_free_mib=round(free))
-                memory = {}
-                try:
-                    yield from stream_lines(command, speech_line, store=TASKS, task_id=task_id,
-                                            output_dir=TTS_DIR, memory=memory)
-                    TASKS.start(task_id, "tts", metrics={"local": True, **memory})
-                    return
-                except NativeStreamError as exc:
-                    pending = exc.pending
-                    cpu_reason = str(exc)
-    finally:
-        OMNIVOICE_LOCK.release()
-    while True:
-        line = pending.pop(0) if pending else speech_line()
-        if line is None:
-            return
-        TASKS.check(task_id)
-        text = _strip_sound_tags(line)
-        path = synthesize(text, lang, task_id, cpu_only_reason=cpu_reason)
-        yield line, path
 
 
 def _wants_play(data, query):
@@ -728,17 +511,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urlparse(self.path).path
         if path == "/health":
-            fast = TTS_BACKEND == "silero_pocket"
-            tts_ready = FAST_TTS.available() if fast else _omnivoice_ready()
             checks = {
                 "stt_model": STT_MODEL.is_file(),
                 "whisper": WHISPER_BIN.is_file(),
-                "tts": tts_ready,
-                "tts_backend": TTS_BACKEND,
-                # Informational (a string, so it never fails the check): CPU covers an absent GPU.
-                "tts_gpu": "not used" if fast else ("ready" if _omnivoice_gpu_ready() else "unavailable"),
-                "tts_backend_supported": TTS_BACKEND in {"silero_pocket", "omnivoice"},
-                "russian_tts": tts_ready,
+                "tts": FAST_TTS.available(),
                 "tts_dir": TTS_DIR.is_dir(),
                 "player": ((PLAYER_ENABLED and PLAYER.available()) if streaming_enabled() and OUTPUT_MODE == "native"
                            else OUTPUT_MODE != "cast" or (not PLAYER_ENABLED) or PLAYER.available()),
@@ -781,9 +557,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/models":
             self._json(200, {
                 "stt": str(STT_MODEL),
-                "tts_backend": TTS_BACKEND,
-                "tts_en": FAST_TTS.model("en") if TTS_BACKEND == "silero_pocket" else OMNIVOICE_MODEL_NAME,
-                "tts_ru": FAST_TTS.model("ru") if TTS_BACKEND == "silero_pocket" else OMNIVOICE_MODEL_NAME,
+                "tts": FAST_TTS.model(),
             })
             return
         if path == "/tasks":
@@ -839,15 +613,13 @@ class Handler(BaseHTTPRequestHandler):
             path = urlparse(self.path).path
             if path == "/voice/live":
                 task_id = _task_id(query)
-                lang = query.get("lang", ["auto"])[0]
                 if (not voice_live_enabled() or self.client_address[0] != "127.0.0.1"
                         or not re.fullmatch(r"[0-9a-f]{32}", task_id or "")
-                        or lang not in {"auto", "en", "ru"}
                         or self.headers.get("transfer-encoding") != "chunked"):
                     self._json(400, {"error": "Invalid local voice capture"})
                     return
                 self.connection.settimeout(15)
-                LIVE_TURNS.run(task_id, self._voice_chunks(), lang,
+                LIVE_TURNS.run(task_id, self._voice_chunks(),
                                lambda: self._json(202, {"task_id": task_id}))
                 return
             raw = self._body()
@@ -923,7 +695,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/speak":
                 task_id = _ensure_task(task_id, source="http")
                 text = str(data.get("text", "")).strip()
-                lang = str(data.get("lang", query.get("lang", ["en"])[0]))
+                lang = _english(data.get("lang", query.get("lang", ["en"])[0]))
                 stage = "tts"
                 TASKS.start(task_id, stage, text=text, lang=lang)
                 audio = synthesize(text, lang, task_id)
@@ -937,7 +709,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/answer":
                 task_id = _ensure_task(task_id, source="http")
                 text = str(data.get("text", "")).strip()
-                lang = str(data.get("lang", "auto")).lower()
+                lang = _english(data.get("lang"))
                 speaker = str(data.get("speaker") or "").strip() or None
                 remember_speaker(task_id, speaker)
                 # Streamed sentences go out over Cast, which would replace music.
@@ -967,7 +739,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("audio body is required")
                 final_stage = "transcribe" if path == "/transcribe" else "output"
                 task_id = _ensure_task(task_id, source="http", final_stage=final_stage)
-                lang = str(query.get("lang", ["auto"])[0])
+                lang = _english(query.get("lang", ["en"])[0])
                 stage = "transcribe"
                 TASKS.start(task_id, stage, lang=lang, bytes=len(raw))
                 with tempfile.NamedTemporaryFile(prefix="input-", suffix=".audio",
@@ -1036,8 +808,7 @@ def main():
     music.start(DATA_DIR, TTS_DIR, url_for=lambda path: tts_urls(path)["audio_url"])
     skills.load_modules()
     print(f"voice commands: {', '.join(skills.names())}", flush=True)
-    if TTS_BACKEND == "silero_pocket":
-        FAST_TTS.warm()
+    FAST_TTS.warm()
     if voice_live_enabled():
         LIVE_TURNS.warm()
     if MONITOR_ENABLED:

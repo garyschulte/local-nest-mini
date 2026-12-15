@@ -22,9 +22,8 @@ class LiveTurns:
         self.current = None
 
     def warm(self):
-        for name, labels in TOOL_LABELS.items():
-            for lang, text in labels.items():
-                self.status_audio[name, lang] = self.speak_pcm(text, lang, None)
+        for name, text in TOOL_LABELS.items():
+            self.status_audio[name] = self.speak_pcm(text, "en", None)
 
     def get(self, task_id):
         with self.lock:
@@ -32,7 +31,8 @@ class LiveTurns:
                 return self.current
         return None
 
-    def run(self, task_id, chunks, lang, received):
+    def run(self, task_id, chunks, received):
+        lang = "en"
         url = f"{self.base_url}/live/{task_id}.mp3"
         stream = CastStream(url, task_id, self.store, self.player)
         with self.lock:
@@ -53,7 +53,7 @@ class LiveTurns:
         try:
             pcm = bytearray()
             try:
-                voice = VoiceLive(lang, check)
+                voice = VoiceLive(check)
             except TaskCancelled:
                 raise
             except Exception as exc:
@@ -86,8 +86,7 @@ class LiveTurns:
                 nonlocal answer_started
                 if audio:
                     if not answer_started and voice:
-                        engine = "Azure / Harper Narrator" if lang == "ru" else "Azure / Ava"
-                        self.store.start(task_id, "tts", engine=engine)
+                        self.store.start(task_id, "tts", engine="Azure / Ava")
                     answer_started = True
                     stream.append(audio)
 
@@ -109,10 +108,10 @@ class LiveTurns:
                 append_answer(audio)
 
             def announce(name):
-                labels = TOOL_LABELS[name]
-                self.store.start(task_id, "process", tool=labels[lang])
-                clip = self.status_audio.get((name, lang))
-                stream.append(clip if clip else self.speak_pcm(labels[lang], lang, task_id))
+                label = TOOL_LABELS.get(name, TOOL_LABELS["web_search"])
+                self.store.start(task_id, "process", tool=label)
+                clip = self.status_audio.get(name)
+                stream.append(clip if clip else self.speak_pcm(label, lang, task_id))
 
             if voice:
                 try:
@@ -123,13 +122,12 @@ class LiveTurns:
                             self.store.finish(task_id, stage, text="")
                             self.store.skip(task_id, "output", "empty transcript")
                             return
-                        lang = reply_language(lang, query)
                         input_seconds = len(pcm) / 32000
                         self.store.finish(task_id, stage, text=query, lang=lang,
                                           metrics={**voice.metrics["transcribe"], "audio_seconds": input_seconds})
                         stage = "process"
                         self.store.start(task_id, stage, text=query, engine="Azure Voice Live")
-                        reply = voice.respond(lang, on_audio=append_answer, on_tool=announce)
+                        reply = voice.respond(on_audio=append_answer, on_tool=announce)
                         if not answer_started:
                             raise RuntimeError("Azure Voice Live returned no audio")
                         check()
@@ -161,15 +159,13 @@ class LiveTurns:
                 if not query:
                     self.store.skip(task_id, "output", "empty transcript")
                     return
-                lang = reply_language(lang, query)
                 stage = "process"
                 self.store.start(task_id, stage, text=query, engine="Responses fallback")
                 reply = processor.respond(query, check=check, on_sentence=speak, task_id=task_id)
             if voice:
-                engine = "Azure / Harper Narrator" if lang == "ru" else "Azure / Ava"
                 self.store.finish(task_id, "process", response=reply, lang=lang,
                                   metrics=voice.metrics["process"])
-                self.store.finish(task_id, "tts", engine=engine, metrics=voice.metrics["tts"])
+                self.store.finish(task_id, "tts", engine="Azure / Ava", metrics=voice.metrics["tts"])
             else:
                 self.store.finish(task_id, "process", response=reply, lang=lang)
                 metrics = {"local": True, **local_peaks, "audio_seconds": local_audio_bytes / 48000}
@@ -196,8 +192,3 @@ class LiveTurns:
                 except Exception:
                     pass
 
-
-def reply_language(lang, text):
-    if lang in {"en", "ru"}:
-        return lang
-    return "ru" if any("\u0400" <= char <= "\u04ff" for char in text) else "en"

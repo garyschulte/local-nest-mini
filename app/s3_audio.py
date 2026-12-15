@@ -71,9 +71,9 @@ def strip_wake_word(text: str) -> str:
 # opens the mic without the user asking, so answering these would loop.
 HALLUCINATIONS = {
     "you", "thank you", "thanks", "thanks for watching", "thank you for watching",
-    "bye", "продолжение следует", "спасибо", "спасибо за внимание",
+    "bye",
 }
-LETTER = re.compile(r"[A-Za-zЀ-ӿ]")
+LETTER = re.compile(r"[A-Za-z]")
 
 
 def is_noise_transcript(text: str) -> bool:
