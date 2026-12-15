@@ -66,10 +66,13 @@ WORKDIR /app
 
 COPY requirements.txt /app/requirements.txt
 RUN /opt/venv/bin/pip install --no-cache-dir -r /app/requirements.txt
-# Piper speech runs in its own environment (onnxruntime, no torch).
+# Piper speech runs in its own environment (onnxruntime, no torch). The
+# launcher must exec the venv's python: a symlink to it would start Python
+# outside the venv (pyvenv.cfg is looked up beside the launched path).
 COPY requirements-fast-tts.txt /app/requirements-fast-tts.txt
 RUN /opt/fast-tts/bin/pip install --no-cache-dir -r /app/requirements-fast-tts.txt \
- && ln -s /opt/fast-tts/bin/python /usr/local/bin/fast-tts-python \
+ && printf '#!/bin/sh\nexec /opt/fast-tts/bin/python "$@"\n' > /usr/local/bin/fast-tts-python \
+ && chmod 0755 /usr/local/bin/fast-tts-python \
  && /usr/local/bin/fast-tts-python -I -c "import numpy, soundfile, piper"
 ENV FAST_TTS_PYTHON=/usr/local/bin/fast-tts-python
 
