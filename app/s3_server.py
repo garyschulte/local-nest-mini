@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import logging
 import os
@@ -14,6 +15,7 @@ import urllib.parse
 import urllib.error
 import urllib.request
 import uuid
+import wave
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -116,9 +118,10 @@ def control_reply(service):
     """Use an existing owned-device control capture, without any cloud call."""
     if service not in {"assistant-settings", "enrollment-fetcher", "assistant-voiceless"}:
         return b""
-    for path in sorted((DATA_DIR / "streams").glob("*-req.bin")):
-        response = path.with_name(path.name.replace("-req.bin", "-resp.bin"))
-        if not response.is_file() or response.stat().st_size > 65536:
+    # Only owned-device captures have a reply; per-turn request captures don't.
+    for response in sorted((DATA_DIR / "streams").glob("*-resp.bin")):
+        path = response.with_name(response.name.replace("-resp.bin", "-req.bin"))
+        if not path.is_file() or response.stat().st_size > 65536:
             continue
         try:
             with path.open("rb") as source:
@@ -214,6 +217,15 @@ def _assistant(path, body, content_type, task_id=None, timeout=300):
     except urllib.error.HTTPError as exc:
         detail = json.loads(exc.read(16384) or b"{}").get("error", str(exc))
         raise RuntimeError(f"local {path.split('?')[0]}: {detail}") from exc
+
+
+def wav_bytes(pcm):
+    """16 kHz mono s16le PCM as a WAV file."""
+    out = io.BytesIO()
+    with wave.open(out, "wb") as audio:
+        audio.setparams((1, 2, endpoint.RATE, 0, "NONE", "not compressed"))
+        audio.writeframes(pcm)
+    return out.getvalue()
 
 
 def _run_query(audio, task_id, byte_count, segment_sizes, received, follow_on=False):
@@ -361,16 +373,22 @@ class Stream:
         self.endpoint_task = None
         self.speech_end_detected_at = None
         self.trailing_audio_ms = None
+        self.meter = endpoint.LevelMeter()
+        # Decoded 16 kHz audio at the endpoint decision: sent to STT as is.
+        self.endpoint_pcm = None
         self.capture = DATA_DIR / "streams" / f"{self.flow_id}-req.bin"
 
     def receive(self, data):
         self.body.extend(data)
-        self.capture.parent.mkdir(parents=True, exist_ok=True)
+        new = not self.body[len(data):]
+        if new:
+            self.capture.parent.mkdir(parents=True, exist_ok=True)
         with self.capture.open("ab") as out:
-            os.fchmod(out.fileno(), 0o600)
-            if os.geteuid() == 0:
-                owner = DATA_DIR.stat()
-                os.fchown(out.fileno(), owner.st_uid, owner.st_gid)
+            if new:  # Permissions once, not for every chunk.
+                os.fchmod(out.fileno(), 0o600)
+                if os.geteuid() == 0:
+                    owner = DATA_DIR.stat()
+                    os.fchown(out.fileno(), owner.st_uid, owner.st_gid)
             out.write(data)
         frames = []
         while self.frame_offset + 5 <= len(self.body):
@@ -549,10 +567,11 @@ class Server:
                 pcm = await asyncio.to_thread(endpoint.decode_pcm, audio)
                 if state.voice and not state.done and state.wake_audio_seen:
                     await state.voice.feed(audio, pcm)
-                levels = endpoint.frame_levels(pcm)
+                levels = state.meter.update(pcm)
                 decision, at = endpoint.decide(levels)
                 if not decision or state.done:
                     continue
+                state.endpoint_pcm = pcm
                 if decision == endpoint.SPEECH_END:
                     state.speech_end_detected_at = time.monotonic()
                     state.trailing_audio_ms = round((len(levels) * endpoint.FRAME / endpoint.RATE - at) * 1000)
@@ -651,9 +670,6 @@ class Server:
             log('s3_no_query_audio', flow=state.flow_id)
             await self.quiet_close(conn, writer, state, window, "no query audio")
             return
-        capture = DATA_DIR / "streams" / f"{state.flow_id}-req.bin"
-        capture.parent.mkdir(parents=True, exist_ok=True)
-        capture.write_bytes(body)
         if state.voice:
             await state.voice.feed(audio)
             if state.voice.writer is not None:
@@ -668,8 +684,10 @@ class Server:
             async with self.model_lock:
                 state.query_started = True
                 remember_speaker(state.flow_id, writer)
+                # The endpoint already decoded the query: STT needs no conversion.
+                stt_audio = wav_bytes(state.endpoint_pcm) if state.endpoint_pcm else audio
                 result = await asyncio.to_thread(
-                    _run_query, audio, state.flow_id, len(body),
+                    _run_query, stt_audio, state.flow_id, len(body),
                     [len(x) for x in segments], state.started, not has_wake_audio(body),
                 )
         except Exception as exc:

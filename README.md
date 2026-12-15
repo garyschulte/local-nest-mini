@@ -173,12 +173,8 @@ one final request with tool use disabled. The next user message starts a fresh
 allowance. Tool results are limited to 16 KB each and stay within the current
 response; the shared 50-message history retains user messages and final replies.
 
-`LLM_STREAMING=auto` (the default) starts speech on native Nest turns as soon as
-the first complete sentence is available when Cast is enabled and its receiver
-SDK is cached locally. Set
-`LLM_STREAMING=0` in `.env` to send the full reply as one clip, or `1` to
-explicitly enable streaming for native `/answer` clients that acknowledge delivery.
-The model is instructed to keep answers under about ten seconds unless asked
+Replies always stream: the model's answer is read as it is generated, and each
+sentence is spoken as soon as it is complete. The model is instructed to keep answers under about ten seconds unless asked
 for an explanation, to put the direct answer first, and to put each sentence on
 its own line. Piper stays loaded in a CPU worker across sentences and requests;
 each sentence becomes a WAV clip.
@@ -190,8 +186,13 @@ delivery is acknowledged, later sentences play through Cast in order. The
 handoff waits for the first clip's duration plus a short playback guard; this
 is an estimate, not a device playback-completion acknowledgement. Each Cast
 clip finishes before the next starts. Synthesis runs ahead with bounded queues.
-This requires `PLAYER_ENABLED=1` and the offline Cast receiver assets from
-`host/setup-cast.sh`. Interrupting the task stops queued playback, and a new
+Later sentences go to the Cast player of the speaker that asked. Music on that
+speaker stays paused until the last sentence has played, then resumes where it
+was. Without Cast (`PLAYER_ENABLED=0`, or the receiver assets from
+`host/setup-cast.sh` missing) every sentence goes into the one native reply,
+which is then ready only when the model has finished. A skill reply's pitch
+shift is applied in the same ffmpeg pass that encodes the native clip.
+Interrupting the task stops queued playback, and a new
 streaming turn supersedes the previous turn's remaining speech. History saves
 the complete final response, and the tool budget still applies to the
 whole response. Browser Test pipelines keep their explicit playback controls.
@@ -208,6 +209,12 @@ LLM and local assistant HTTP requests allow five minutes (300 seconds) per
 request; `/answer` includes LLM generation and TTS (up to the first audio clip
 in streaming mode). Whisper inference also allows five minutes. S3 heartbeats continue during processing, but these timeouts
 do not override any deadline enforced by the Nest itself.
+
+Files that only matter for a while are swept every ten minutes: reply audio
+after `TTS_KEEP_HOURS` (6), per-turn request captures in `data/streams` after
+`CAPTURE_KEEP_DAYS` (7; owned-device captures with a `-resp.bin` are kept),
+pipeline history after `HISTORY_KEEP_DAYS` (30), and logs over `LOG_MAX_MB`
+(20) are moved to `<name>.1`. `0` turns a rule off.
 
 For offline Cast playback, run `bash host/setup-cast.sh` once to cache the public
 receiver SDK, then restart. The proxy serves a local WAV receiver at the Nest's

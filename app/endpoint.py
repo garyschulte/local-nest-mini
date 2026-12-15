@@ -57,6 +57,24 @@ def frame_levels(pcm: bytes) -> list[float]:
     return levels
 
 
+class LevelMeter:
+    """frame_levels of a growing recording, measuring only the frames not seen yet.
+
+    Decoding a FLAC prefix always yields the same leading samples, so levels
+    already computed stay valid; a shorter recording means a new one began.
+    """
+
+    def __init__(self):
+        self.levels = []
+
+    def update(self, pcm: bytes) -> list[float]:
+        done = len(self.levels) * FRAME * 2
+        if len(pcm) < done:
+            self.levels, done = [], 0
+        self.levels.extend(frame_levels(pcm[done:]))
+        return self.levels
+
+
 def _sustained(active, need):
     """Keep only runs of at least `need` consecutive active frames."""
     kept = [False] * len(active)

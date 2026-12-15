@@ -43,6 +43,11 @@ class TaskHistory:
                 ON CONFLICT (id) DO UPDATE SET created=excluded.created, task=excluded.task
             """, (task["id"], task["created"], payload))
 
+    def prune(self, before: float) -> int:
+        """Delete pipelines created before the given time; returns how many."""
+        with closing(self._connect()) as db, db:
+            return db.execute("DELETE FROM pipeline_history WHERE created < ?", (before,)).rowcount
+
     def page(self, *, before: str | None = None, limit: int = 25) -> dict:
         where = """
             WHERE (created, id) < (SELECT created, id FROM pipeline_history WHERE id = ?)

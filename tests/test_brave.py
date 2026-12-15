@@ -1,6 +1,7 @@
 """Brave's web, news and place search tools, against a local fixture, never the live API."""
 
 from datetime import datetime
+import gzip
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -236,6 +237,51 @@ class BraveTests(unittest.TestCase):
             self.assertEqual(web_tools.instructions(), "")
         with patch.dict(os.environ, {"WEB_TOOL_CALLS": "3"}):
             self.assertIn("at most three times", web_tools.instructions())
+
+
+class KeepAlive(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self):
+        self.server.peers.append(self.client_address[1])
+        body = gzip.compress(json.dumps({"ok": True}).encode())
+        self.send_response(200)
+        self.send_header("Content-Encoding", "gzip")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+        if self.server.drop_after_reply:
+            self.close_connection = True  # an idle keep-alive the server drops
+
+    def log_message(self, *args):
+        pass
+
+
+class ConnectionReuseTests(unittest.TestCase):
+    def setUp(self):
+        self.api = ThreadingHTTPServer(("127.0.0.1", 0), KeepAlive)
+        self.api.peers, self.api.drop_after_reply = [], False
+        thread = threading.Thread(target=self.api.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(self.api.server_close)
+        self.addCleanup(self.api.shutdown)
+        for p in (patch.dict(os.environ, {"BRAVE_API_KEY": "brave-key"}),
+                  patch.object(brave, "BASE_URL", f"http://127.0.0.1:{self.api.server_port}/res/v1"),
+                  patch.object(brave, "_connection", None)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_searches_share_one_connection_and_accept_gzip(self):
+        for _ in range(3):
+            self.assertEqual(brave._get("/web/search", {"q": "x"}), {"ok": True})
+        self.assertEqual(len(set(self.api.peers)), 1)
+
+    def test_a_connection_the_server_dropped_is_reopened_once(self):
+        self.api.drop_after_reply = True
+        brave._get("/web/search", {"q": "x"})
+        self.assertEqual(brave._get("/web/search", {"q": "y"}), {"ok": True})
+        self.assertEqual(len(set(self.api.peers)), 2)
 
 
 if __name__ == "__main__":

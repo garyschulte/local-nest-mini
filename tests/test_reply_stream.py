@@ -55,7 +55,7 @@ class ReplyStreamTests(unittest.TestCase):
             time.sleep(.01)
         self.fail("Streaming worker did not finish")
 
-    def manager(self, respond, synthesize=None, guard=.01):
+    def manager(self, respond, synthesize=None, guard=.01, **options):
         def clips(next_line, lang, task_id):
             while True:
                 line = next_line()
@@ -68,9 +68,54 @@ class ReplyStreamTests(unittest.TestCase):
                                transcode=lambda path, task_id: path.with_suffix('.ogg'),
                                duration=lambda path, task_id: .05,
                                urls=lambda path: {"audio_url": str(path), "audio_path": str(path)},
-                               player=self.player, guard=guard)
+                               player=self.player, guard=guard, **options)
         self.jobs.append(manager)
         return manager
+
+    def test_without_cast_every_sentence_goes_into_one_native_clip(self):
+        import wave
+        def respond(text, *, on_sentence, check, task_id):
+            on_sentence("First.")
+            on_sentence("Second.")
+            return "First. Second."
+        def clips(next_line, lang, task_id):
+            while (line := next_line()) is not None:
+                path = self.root / f"{len(list(self.root.iterdir()))}.wav"
+                with wave.open(str(path), "wb") as audio:
+                    audio.setparams((1, 2, 22050, 0, "NONE", "not compressed"))
+                    audio.writeframes(b"\x01\x00" * 2205)
+                yield line, path
+        done = []
+        manager = self.manager(respond, clips, on_done=lambda *args: done.append(args))
+        task = self.store.create()["id"]
+        first = manager.start(task, "hello", "en", speaker="kitchen", cast=False)
+        self.assertEqual(first["response"], "First. Second.")
+        with wave.open(first["audio_path"]) as audio:
+            self.assertEqual(audio.getnframes(), 4410)  # both sentences
+        manager.deliver(task, 100)
+        self.wait(lambda: not manager.jobs)
+        self.player.play.assert_not_called()
+        self.assertEqual(done[0][:2], (task, "kitchen"))
+        self.assertGreater(done[0][2], 0)  # music waits for the native clip to finish
+        self.assertEqual(self.store.get(task)["status"], "done")
+
+    def test_streams_use_the_asking_speakers_player_and_report_when_done(self):
+        def respond(text, *, on_sentence, check, task_id):
+            on_sentence("First.")
+            on_sentence("Second.")
+            return "First. Second."
+        players, done = {}, []
+        def player_for(speaker):
+            players.setdefault(speaker, Mock(**{"play.return_value": {"played": True}}))
+            return players[speaker]
+        manager = self.manager(respond, on_done=lambda *args: done.append(args), player_for=player_for)
+        task = self.store.create()["id"]
+        manager.start(task, "hello", "en", speaker="kitchen")
+        manager.deliver(task, 100)
+        self.wait(lambda: not manager.jobs)
+        self.assertEqual(players["kitchen"].play.call_count, 1)
+        self.player.play.assert_not_called()
+        self.assertEqual(done, [(task, "kitchen", 0.0)])
 
     def test_first_sentence_returns_early_then_casts_without_overlap(self):
         release_text, release_cast, casting = threading.Event(), threading.Event(), threading.Event()
@@ -202,9 +247,8 @@ class ReplyStreamTests(unittest.TestCase):
              patch.object(server, 'DATA_DIR', self.root), \
              patch.object(server, 'OUTPUT_MODE', 'native'), \
              patch.object(server, 'PLAYER_ENABLED', True), \
-             patch.object(server.PLAYER, 'available', return_value=True), \
-             patch.dict(os.environ, {'LLM_STREAMING': 'auto'}):
-            self.assertFalse(server._streams_native_reply())
+             patch.object(server.PLAYER, 'available', return_value=True):
+            self.assertTrue(server._cast_ready())
             http = ThreadingHTTPServer(('127.0.0.1', 0), QuietHandler)
             worker = threading.Thread(target=http.serve_forever, daemon=True)
             worker.start()

@@ -16,13 +16,15 @@ descriptions and the results. No page is ever fetched.
 """
 
 from datetime import datetime, timedelta
+import gzip
 import html
+import http.client
 import json
 import os
 import re
-from urllib.error import HTTPError, URLError
+import ssl
+import threading
 from urllib.parse import urlencode, urlsplit
-from urllib.request import Request, urlopen
 
 BASE_URL = "https://api.search.brave.com/res/v1"
 OUTPUT_BYTES = 4000  # plain web and news results; more only slows the model down
@@ -121,32 +123,83 @@ def instructions(limit_words: str) -> str:
 
 # --- HTTP ------------------------------------------------------------------
 
+# One kept-alive connection: a search turn makes up to WEB_TOOL_CALLS requests,
+# and a new TLS handshake for each costs a few hundred milliseconds.
+_connection = None
+_connection_for = None
+_connection_lock = threading.Lock()
+_tls = None
+
+
+def _open(url, timeout):
+    global _connection, _connection_for, _tls
+    target = (url.scheme, url.hostname, url.port)
+    if _connection is None or _connection_for != target:
+        if _connection is not None:
+            _connection.close()
+        if url.scheme == "https":
+            _tls = _tls or ssl.create_default_context()
+            _connection = http.client.HTTPSConnection(url.hostname, url.port, timeout=timeout, context=_tls)
+        else:
+            _connection = http.client.HTTPConnection(url.hostname, url.port, timeout=timeout)
+        _connection_for = target
+    elif _connection.sock is not None:
+        _connection.sock.settimeout(timeout)
+    return _connection
+
+
+def _fetch(url, headers, timeout):
+    """(status, body) over the shared connection; once more if an idle one was dropped."""
+    global _connection
+    target = urlsplit(url)
+    path = target.path + (f"?{target.query}" if target.query else "")
+    with _connection_lock:
+        for attempt in (1, 2):
+            connection = _open(target, timeout)
+            try:
+                connection.request("GET", path, headers=headers)
+                response = connection.getresponse()
+                body = response.read()
+                if response.getheader("Content-Encoding") == "gzip":
+                    body = gzip.decompress(body)
+                if response.will_close:
+                    connection.close()
+                return response.status, body
+            except (http.client.HTTPException, OSError) as exc:
+                connection.close()
+                _connection = None
+                # A kept-alive connection the server closed fails at once; retry
+                # that on a fresh one, but never a timeout.
+                if attempt == 2 or isinstance(exc, TimeoutError):
+                    raise
+
+
 def _get(path, params, headers=None):
     key = _setting("BRAVE_API_KEY")
     if not key:
         raise BraveError("Web search is not configured")
     params = {name: value for name, value in params.items() if value not in (None, "")}
-    request = Request(f"{BASE_URL}{path}?{urlencode(params, doseq=True)}", headers={
-        "X-Subscription-Token": key, "Accept": "application/json", **(headers or {})})
+    url = f"{BASE_URL}{path}?{urlencode(params, doseq=True)}"
     try:
-        with urlopen(request, timeout=float(_setting("BRAVE_TIMEOUT", "8"))) as response:
-            return json.load(response)
-    except HTTPError as exc:
+        status, body = _fetch(url, {"X-Subscription-Token": key, "Accept": "application/json",
+                                    "Accept-Encoding": "gzip", **(headers or {})},
+                              float(_setting("BRAVE_TIMEOUT", "8")))
+    except (http.client.HTTPException, OSError, EOFError):
+        raise BraveError("Brave Search request failed or timed out") from None
+    if status >= 400:
         code = None
         try:
-            body = json.loads(exc.read() or b"{}")
-            code = (body.get("error") or {}).get("code") if isinstance(body, dict) else None
-        except (ValueError, OSError, AttributeError):
+            error = json.loads(body or b"{}")
+            code = (error.get("error") or {}).get("code") if isinstance(error, dict) else None
+        except (ValueError, AttributeError):
             pass
-        finally:
-            exc.close()
         if code in ("OPTION_NOT_IN_PLAN", "API_KEY_NOT_GRANTED", "RESOURCE_NOT_ALLOWED"):
-            raise BraveError("This search isn't included in the Brave plan or key", code) from None
+            raise BraveError("This search isn't included in the Brave plan or key", code)
         reason = {401: "rejected the API key", 403: "rejected the API key", 422: "rejected the request",
-                  429: "rate limit reached"}.get(exc.code, f"returned HTTP {exc.code}")
-        raise BraveError(f"Brave Search {reason}", code or exc.code) from None
-    except (URLError, TimeoutError, OSError):
-        raise BraveError("Brave Search request failed or timed out") from None
+                  429: "rate limit reached"}.get(status, f"returned HTTP {status}")
+        raise BraveError(f"Brave Search {reason}", code or status)
+    try:
+        return json.loads(body)
     except (ValueError, UnicodeError):
         raise BraveError("Brave Search returned invalid JSON") from None
 

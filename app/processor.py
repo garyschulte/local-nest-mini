@@ -547,11 +547,6 @@ def _summarize(dropped, previous) -> str:
     return text.strip()
 
 
-def streaming_enabled(*, default=False) -> bool:
-    value = os.environ.get("LLM_STREAMING", "auto").strip().lower()
-    return default if value == "auto" else value in {"1", "true", "yes"}
-
-
 def _api_style(base_url):
     style = os.environ.get("LLM_API", "auto").strip().lower()
     if style == "auto":
@@ -660,14 +655,14 @@ def _request_response(messages: list[dict[str, str]], *, on_sentence=None, check
             payload["reasoning"] = {"effort": reasoning}
         else:
             payload["reasoning_effort"] = reasoning
-    if on_sentence is not None or streaming_enabled():
-        payload["stream"] = True
-        # Local servers (Ollama, llama.cpp, vLLM) report prompt tokens with this,
-        # which calibrates the context-size estimate.
-        if not responses and (url.hostname.endswith(".openai.azure.com")
-                              or url.hostname in {"api.openai.com", "openrouter.ai",
-                                                  "localhost", "127.0.0.1", "::1"}):
-            payload["stream_options"] = {"include_usage": True}
+    # Always stream: sentences are spoken as they arrive.
+    payload["stream"] = True
+    # Local servers (Ollama, llama.cpp, vLLM) report prompt tokens with this,
+    # which calibrates the context-size estimate.
+    if not responses and (url.hostname.endswith(".openai.azure.com")
+                          or url.hostname in {"api.openai.com", "openrouter.ai",
+                                              "localhost", "127.0.0.1", "::1"}):
+        payload["stream_options"] = {"include_usage": True}
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     api_key = os.environ.get("LLM_API_KEY", "").strip()
     if api_key:

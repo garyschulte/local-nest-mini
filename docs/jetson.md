@@ -215,8 +215,7 @@ LLM_BASE_URL=http://127.0.0.1:11434/v1
 LLM_MODEL=gemma4:e4b
 LLM_API=chat_completions
 LLM_REASONING_EFFORT=none
-LLM_STREAMING=0
-PLAYER_ENABLED=0
+PLAYER_ENABLED=1
 OUTPUT_MODE=native
 FAST_TTS_THREADS=3
 ```
@@ -555,8 +554,9 @@ Piper voice (names as in `rhasspy/piper-voices`, e.g. `en_US-lessac-medium`);
 re-run the TTS model download after changing it. If the voice's files are
 missing the assistant can't speak, and `/health` reports `tts: false`.
 
-Streaming the reply sentence by
-sentence (`LLM_STREAMING=1`) cuts time-to-first-word further.
+Replies always stream sentence by sentence, so the first sentence is spoken
+while the model is still writing the rest; later sentences need Cast
+(`PLAYER_ENABLED=1`).
 
 ### Pushing speech to a speaker (Cast)
 
@@ -611,8 +611,9 @@ the announcement as its own task.
 Skills push the same way with `skills.announce(text, speaker=...)`, which is
 what a timer skill would call when it fires.
 
-`PLAYER_ENABLED=1` does not change how voice turns are answered while
-`LLM_STREAMING=0`; native replies are unaffected.
+With `PLAYER_ENABLED=1`, a voice reply's first sentence is the speaker's own
+reply and the rest play over Cast as they are ready. Without it, all sentences
+go into the native reply.
 
 #### Which speaker asked
 

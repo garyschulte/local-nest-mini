@@ -80,6 +80,7 @@ def main():
 
     for line in sys.stdin:
         output = None
+        request = {}
         try:
             request = json.loads(line)
             text = str(request["text"]).strip()
@@ -102,7 +103,7 @@ def main():
                 raise RuntimeError("TTS returned empty or invalid audio")
             sf.write(output, audio, rate, subtype="PCM_16")
             seconds = len(audio) / rate
-            send({"ok": True, "engine": f"Piper / {voice_name}",
+            send({"ok": True, "id": request.get("id"), "engine": f"Piper / {voice_name}",
                   "language": "en", "threads": args.threads,
                   "generation_seconds": round(generation, 4), "first_chunk_seconds": round(first, 4),
                   "audio_seconds": round(seconds, 4), "rtf": round(generation / seconds, 4),
@@ -111,7 +112,7 @@ def main():
         except Exception as exc:
             if output is not None:
                 output.unlink(missing_ok=True)
-            send({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+            send({"ok": False, "id": request.get("id"), "error": f"{type(exc).__name__}: {exc}"})
 
 
 if __name__ == "__main__":

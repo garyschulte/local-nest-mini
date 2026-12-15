@@ -60,6 +60,41 @@ class TTSTests(unittest.TestCase):
         self.assertEqual([c.args[:2] for c in synthesize.call_args_list],
                          [("Hello.", "en"), ("Goodbye.", "en")])
 
+    def test_stt_ready_wav_skips_ffmpeg_and_other_audio_is_converted(self):
+        import wave
+        ready, other = self.root / "ready.wav", self.root / "other.wav"
+        for path, rate in ((ready, 16000), (other, 22050)):
+            with wave.open(str(path), "wb") as audio:
+                audio.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+                audio.writeframes(b"\x00\x00" * 160)
+        with patch.object(server, "_run", return_value=subprocess.CompletedProcess([], 0, b"", b"")) as run:
+            server._prepare_audio(ready, self.root / "a.wav")
+            run.assert_not_called()
+            self.assertEqual((self.root / "a.wav").read_bytes(), ready.read_bytes())
+            server._prepare_audio(other, self.root / "b.wav")
+            self.assertEqual(run.call_count, 1)
+
+    def test_opus_pass_carries_the_pitch_shift(self):
+        import wave
+        source = self.root / "reply.wav"
+        with wave.open(str(source), "wb") as audio:
+            audio.setparams((1, 2, 22050, 0, "NONE", "not compressed"))
+            audio.writeframes(b"\x00\x00" * 100)
+        def run(command, **kwargs):
+            Path(command[-1]).write_bytes(b"OggS")
+            return subprocess.CompletedProcess(command, 0, b"", b"")
+        with patch.object(server, "_run", side_effect=run) as ffmpeg:
+            server.transcode_ogg(source)
+            self.assertNotIn("-af", ffmpeg.call_args.args[0])
+            server.transcode_ogg(source, semitones=3)
+            command = ffmpeg.call_args.args[0]
+            self.assertEqual(command[command.index("-af") + 1], server.pitch_filter(3, 22050))
+
+    def test_streamed_sentences_leave_the_pitch_to_later(self):
+        with patch.object(server, "synthesize", return_value=self.root / "s.wav") as synthesize:
+            list(server.synthesize_lines(iter(["Hi.", None]).__next__, "en", "task"))
+        self.assertFalse(synthesize.call_args.kwargs["pitch"])
+
     def test_sound_tags_are_removed_without_touching_speech(self):
         cases = {
             "[surprise-wa] Hello!! [question-oh] Hmm... [sigh] Well [laughter]": "Hello!! Hmm... Well",

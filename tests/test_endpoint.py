@@ -1,4 +1,5 @@
 import unittest
+import unittest.mock
 from pathlib import Path
 
 from app import endpoint
@@ -36,6 +37,25 @@ class EndpointDecisionTest(unittest.TestCase):
     def test_floor_adapts_to_quiet_follow_on_gain(self):
         decision, at = endpoint.decide(levels((-59, 1.5), (-33, 0.5), (-59, 1.8)))
         self.assertEqual((decision, at), (endpoint.SPEECH_END, 2.0))
+
+
+class LevelMeterTest(unittest.TestCase):
+    def test_growing_audio_is_measured_once_and_matches_a_full_pass(self):
+        import array, math
+        samples = array.array("h", (int(8000 * math.sin(i / 7)) if 4000 < i < 20000 else 0
+                                    for i in range(32000)))
+        pcm = samples.tobytes()
+        meter = endpoint.LevelMeter()
+        with unittest.mock.patch.object(endpoint, "frame_levels", wraps=endpoint.frame_levels) as levels:
+            for end in (6500, 19000, 32000):  # partial frames are finished on a later pass
+                meter.update(pcm[:end * 2])
+        self.assertEqual(meter.levels, endpoint.frame_levels(pcm))
+        self.assertLess(sum(len(call.args[0]) for call in levels.call_args_list), len(pcm) + 2 * endpoint.FRAME * 2)
+
+    def test_a_shorter_recording_starts_over(self):
+        meter = endpoint.LevelMeter()
+        meter.update(b"\x00\x10" * 8000)
+        self.assertEqual(len(meter.update(b"\x00\x10" * 3200)), 2)
 
 
 class TranscriptFilterTest(unittest.TestCase):

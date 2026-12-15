@@ -9,6 +9,8 @@ import subprocess
 import threading
 import time
 
+from .tasks import TaskCancelled
+
 
 
 
@@ -28,6 +30,10 @@ class FastTTS:
         self.proc = None
         self.responses = None
         self.engines = {}
+        self.request_id = 0
+        # Requests cancelled while the worker was speaking them: id -> output path.
+        # Their late replies are skipped and their audio deleted.
+        self.abandoned = {}
 
     def model(self):
         """The engine that speaks, as the running worker reported it."""
@@ -51,12 +57,16 @@ class FastTTS:
         for pipe in (proc.stdin, proc.stdout):
             if pipe:
                 pipe.close()
+        for output in self.abandoned.values():
+            Path(output).unlink(missing_ok=True)
+        self.abandoned.clear()
 
     def close(self):
         with self.lock:
             self._stop()
 
-    def _receive(self, check, timeout):
+    def _receive(self, check, timeout, request_id=None):
+        """The worker's next reply, or with request_id the reply to that request."""
         deadline = time.monotonic() + timeout
         while True:
             check()
@@ -69,7 +79,12 @@ class FastTTS:
                 continue
             if line is None:
                 raise RuntimeError("Speech model worker exited")
-            return json.loads(line)
+            reply = json.loads(line)
+            if request_id is None or reply.get("id") == request_id:
+                return reply
+            stale = self.abandoned.pop(reply.get("id"), None)
+            if stale:
+                Path(stale).unlink(missing_ok=True)
 
     def _start(self, check):
         if self.proc is not None and self.proc.poll() is None:
@@ -114,21 +129,32 @@ class FastTTS:
 
     def synthesize(self, text, output, *, check=lambda: None, timeout=120, voice=None):
         self._acquire(check)
+        sent = None
         try:
             check()
             self._start(check)
-            request = {"text": text, "output": str(output)}
+            self.request_id += 1
+            request = {"id": self.request_id, "text": text, "output": str(output)}
             if voice:
                 request["voice"] = voice
             self.proc.stdin.write(json.dumps(request) + "\n")
             self.proc.stdin.flush()
-            result = self._receive(check, timeout)
+            sent = self.request_id
+            result = self._receive(check, timeout, sent)
+            sent = None
             check()
             if not result.get("ok"):
                 raise RuntimeError(result.get("error", "Speech generation failed"))
             if not Path(output).is_file():
                 raise RuntimeError("Speech worker returned no audio file")
             return result
+        except TaskCancelled:
+            # A cancelled turn keeps the loaded worker: restarting it costs seconds
+            # on the next turn. Its late reply to this request is skipped.
+            if sent is not None and self.proc is not None:
+                self.abandoned[sent] = output
+            Path(output).unlink(missing_ok=True)
+            raise
         except BaseException:
             self._stop()
             Path(output).unlink(missing_ok=True)

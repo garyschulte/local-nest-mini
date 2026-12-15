@@ -8,8 +8,9 @@
 #   docker run --rm -v "$PWD:/repo" localhost/local-nest-mini:jetson \
 #     bash /repo/host/convert-futo-stt.sh base.en
 # Writes models/stt/futo-<size>.bin. Sizes: tiny.en base.en small.en tiny base small.
-# The container is thrown away afterwards, so the converter's Python packages
-# (transformers) never reach the image.
+# The converter gets its own throwaway environment (CPU torch, numpy,
+# transformers) under the temp dir: Piper's environment has no torch, and the
+# container is thrown away afterwards, so none of it reaches the image.
 set -euo pipefail
 
 size=${1:-base.en}
@@ -32,9 +33,12 @@ done
 curl -fL --retry 3 -o "$work/whisper/whisper/assets/mel_filters.npz" \
   https://raw.githubusercontent.com/openai/whisper/main/whisper/assets/mel_filters.npz
 
-# Reuse the TTS environment's torch and numpy; add transformers for loading.
-uv pip install --quiet --python /opt/fast-tts/bin/python transformers
-fast-tts-python /opt/whisper/convert-h5-to-ggml.py "$work/model" "$work/whisper" "$work/out"
+# torch from the CPU-only index (an aarch64 wheel, no CUDA download), the rest from PyPI.
+uv venv --quiet --python 3.12 "$work/venv"
+uv pip install --quiet --python "$work/venv/bin/python" \
+  --index-url https://download.pytorch.org/whl/cpu 'torch==2.11.0+cpu'
+uv pip install --quiet --python "$work/venv/bin/python" numpy transformers
+"$work/venv/bin/python" /opt/whisper/convert-h5-to-ggml.py "$work/model" "$work/whisper" "$work/out"
 mv "$work/out/ggml-model.bin" "$out"
 
 echo "Wrote $out. Test transcription:"

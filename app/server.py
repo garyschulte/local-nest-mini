@@ -14,6 +14,7 @@ import traceback
 from types import SimpleNamespace
 import urllib.request
 import uuid
+import shutil
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -24,8 +25,9 @@ from .fast_tts import FastTTS
 from .live_turn import LiveTurns
 from .player import PLAYER, player_for
 from . import processor
-from .processor import history_state, remember_speaker, reset_history, respond, streaming_enabled
+from .processor import history_state, remember_speaker, reset_history, respond
 from . import clock, commands, help_topics, music, news, skills, timers, volume, weather  # noqa: F401  (they register skills)
+from . import housekeeping
 from .reply_stream import ReplyStreams
 from .tasks import TASKS, TaskCancelled
 from .telemetry import ProcessPeak
@@ -158,7 +160,19 @@ def _audio_duration(path: Path, task_id: str | None = None) -> float:
         return 0.0
 
 
+def _is_stt_wav(path: Path) -> bool:
+    """Already what whisper wants: 16 kHz mono 16-bit WAV (the S3 server sends this)."""
+    try:
+        with wave.open(str(path), "rb") as audio:
+            return (audio.getframerate(), audio.getnchannels(), audio.getsampwidth()) == (16000, 1, 2)
+    except (wave.Error, EOFError, OSError):
+        return False
+
+
 def _prepare_audio(source: Path, destination: Path, task_id: str | None = None):
+    if _is_stt_wav(source):
+        shutil.copyfile(source, destination)
+        return
     result = _run(
         ["ffmpeg", "-v", "error", "-y", *FFMPEG_THREADS, "-i", source, "-ar", "16000",
          "-ac", "1", "-f", "wav", destination],
@@ -295,7 +309,8 @@ def shift_pitch(path: Path, semitones: float, task_id=None) -> None:
         shifted.unlink(missing_ok=True)
 
 
-def synthesize(text: str, lang: str = "en", task_id: str | None = None) -> Path:
+def synthesize(text: str, lang: str = "en", task_id: str | None = None, *, pitch=True) -> Path:
+    """Speak text to a WAV. pitch=False leaves a skill reply's pitch shift to the caller."""
     text = text.strip()
     if not text:
         raise ValueError("text must not be empty")
@@ -312,7 +327,7 @@ def synthesize(text: str, lang: str = "en", task_id: str | None = None) -> Path:
         TASKS.start(task_id, "tts", engine=FAST_TTS.model())
     report = FAST_TTS.synthesize(text, output, check=lambda: TASKS.check(task_id),
                                  voice=skills.voice_for(task_id))
-    semitones = skills.pitch_for(task_id)
+    semitones = skills.pitch_for(task_id) if pitch else 0
     if semitones:
         shift_pitch(output, semitones, task_id)
     if task_id:
@@ -335,10 +350,15 @@ def tts_urls(path: Path):
     }
 
 
-def transcode_ogg(source: Path, task_id: str | None = None) -> Path:
+def transcode_ogg(source: Path, task_id: str | None = None, *, semitones=0) -> Path:
+    """WAV to Ogg Opus for a native reply, shifting pitch in the same pass."""
     output = source.with_suffix(".ogg")
+    shift = []
+    if semitones:
+        with wave.open(str(source), "rb") as audio:
+            shift = ["-af", pitch_filter(semitones, audio.getframerate())]
     result = _run(
-        ["ffmpeg", "-v", "error", "-y", *FFMPEG_THREADS, "-i", source, "-c:a", "libopus",
+        ["ffmpeg", "-v", "error", "-y", *FFMPEG_THREADS, "-i", source, *shift, "-c:a", "libopus",
          "-b:a", NATIVE_BITRATE, "-ar", "48000", "-ac", "1", "-f", "ogg", output],
         timeout=60,
         task_id=task_id,
@@ -357,7 +377,7 @@ def synthesize_lines(next_line, lang, task_id):
         text = _strip_sound_tags(line)
         if text:
             TASKS.check(task_id)
-            yield text, synthesize(text, lang, task_id)
+            yield text, synthesize(text, lang, task_id, pitch=False)
 
 
 def _wants_play(data, query):
@@ -365,12 +385,16 @@ def _wants_play(data, query):
     return str(value).lower() in {"1", "true", "yes"}
 
 
-def _streams_native_reply(*, acknowledged=False):
-    if OUTPUT_MODE != "native":
-        return False
-    cast_ready = (acknowledged and PLAYER_ENABLED and PLAYER.available()
-                  and all((DATA_DIR / "cast" / name).is_file() for name in CAST_SDK_FILES))
-    return streaming_enabled(default=cast_ready)
+def _cast_ready():
+    """Cast can play the sentences after the first one."""
+    return (PLAYER_ENABLED and PLAYER.available()
+            and all((DATA_DIR / "cast" / name).is_file() for name in CAST_SDK_FILES))
+
+
+def _reply_done(task_id, speaker, seconds):
+    """A streamed reply ends in seconds: music on that speaker resumes after it."""
+    music.MUSIC.on_reply(task_id, speaker, seconds)
+    music.MUSIC.on_delivered(task_id)
 
 
 def _task_id(query, data=None):
@@ -442,8 +466,21 @@ def _output(task_id, result, data, query):
     TASKS.finish(task_id, "output", **player)
 
 
+def _shift_for(path, task_id):
+    """A streamed Cast sentence of a skill reply gets the skill pitch."""
+    semitones = skills.pitch_for(task_id)
+    if semitones:
+        shift_pitch(path, semitones, task_id)
+
+
+# Streamed sentences are synthesized unshifted: the native clip is shifted in its
+# Opus pass and Cast sentences by _shift_for, so a skill reply spawns one ffmpeg
+# fewer before the first audio.
 STREAMS = ReplyStreams(TASKS, respond=respond, synthesize=synthesize_lines,
-                       transcode=transcode_ogg, duration=_audio_duration, urls=tts_urls, player=PLAYER)
+                       transcode=lambda path, task_id: transcode_ogg(
+                           path, task_id, semitones=skills.pitch_for(task_id)),
+                       duration=_audio_duration, urls=tts_urls, player=PLAYER,
+                       on_done=_reply_done, player_for=player_for, shift=_shift_for)
 
 
 def _speak_pcm(text, lang, task_id):
@@ -516,8 +553,8 @@ class Handler(BaseHTTPRequestHandler):
                 "whisper": WHISPER_BIN.is_file(),
                 "tts": FAST_TTS.available(),
                 "tts_dir": TTS_DIR.is_dir(),
-                "player": ((PLAYER_ENABLED and PLAYER.available()) if streaming_enabled() and OUTPUT_MODE == "native"
-                           else OUTPUT_MODE != "cast" or (not PLAYER_ENABLED) or PLAYER.available()),
+                # Native replies work without Cast (one clip); the switch and Cast mode need it.
+                "player": not PLAYER_ENABLED or PLAYER.available(),
                 "output_mode": OUTPUT_MODE,
                 "voice_live": "configured" if voice_live_enabled() else "disabled",
                 "native_template": OUTPUT_MODE != "native" or NATIVE_TEMPLATE.is_file(),
@@ -654,11 +691,12 @@ class Handler(BaseHTTPRequestHandler):
                 error = meta.pop("error", None)
                 timing = {key: meta[key] for key in ("endpoint_to_native_ms", "speech_to_native_ms")
                           if key in meta}
-                # The speaker is playing the reply now; music resumes after it.
-                music.MUSIC.on_delivered(task_id)
                 if STREAMS.deliver(task_id, meta.get("bytes", 0), error, **timing):
+                    # Music resumes when the stream's last sentence has played.
                     self._json(200, {"task_id": task_id, "streaming": True})
                     return
+                # The speaker is playing the reply now; music resumes after it.
+                music.MUSIC.on_delivered(task_id)
                 if error:
                     TASKS.fail(task_id, "output", str(error), **meta)
                 else:
@@ -712,11 +750,12 @@ class Handler(BaseHTTPRequestHandler):
                 lang = _english(data.get("lang"))
                 speaker = str(data.get("speaker") or "").strip() or None
                 remember_speaker(task_id, speaker)
-                # Streamed sentences go out over Cast, which would replace music.
-                if (_streams_native_reply(acknowledged=data.get("native_ack") is True)
-                        and not music.MUSIC.active(speaker)):
+                # Speaker turns stream: the first sentence is the native reply and
+                # later ones play over Cast (music is held until the reply ends).
+                if OUTPUT_MODE == "native" and data.get("native_ack") is True:
                     stage = "process"
-                    self._json(200, STREAMS.start(task_id, text, lang))
+                    self._json(200, STREAMS.start(task_id, text, lang, speaker=speaker,
+                                                  cast=_cast_ready()))
                     return
                 stage = "process"
                 TASKS.start(task_id, stage, text=text, lang=lang)
@@ -796,6 +835,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     TASKS.enable_history(DATA_DIR / "pipeline-history.sqlite3")
+    housekeeping.start(DATA_DIR, TTS_DIR, TASKS.history)
     skills.set_announcer(announce)
     # The conversation survives restarts unless HISTORY_FILE is "off".
     history_file = os.environ.get("HISTORY_FILE", str(DATA_DIR / "conversation.json")).strip()
@@ -821,8 +861,7 @@ def main():
                                                         reset=reset_history))
         print(f"monitor listening on {MONITOR_HOST}:{monitor.server_port}", flush=True)
     server = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), Handler)
-    warm_cast = voice_live_enabled() or OUTPUT_MODE == "cast" or _streams_native_reply(acknowledged=True)
-    if warm_cast and PLAYER_ENABLED and PLAYER.available():
+    if PLAYER_ENABLED and PLAYER.available():
         threading.Thread(target=PLAYER.warm, name="cast-warm", daemon=True).start()
     print(f"processor listening on {LISTEN_HOST}:{LISTEN_PORT}", flush=True)
     server.serve_forever()

@@ -88,6 +88,8 @@ class ProcessorTests(unittest.TestCase):
                 {"role": "system", "content": processor.SYSTEM_PROMPT},
                 {"role": "user", "content": "Hello"},
             ],
+            "stream": True,
+            "stream_options": {"include_usage": True},
         })
 
     def test_authentication_and_reasoning_when_configured(self):
@@ -500,7 +502,7 @@ class ProcessorTests(unittest.TestCase):
         def sentence(text):
             lines.append(text)
             heard.set()
-        with patch.dict(os.environ, {"LLM_STREAMING": "auto"}):
+        with patch.dict(os.environ, {}):
             worker = threading.Thread(target=lambda: result.append(
                 processor.respond("Hello", on_sentence=sentence)))
             worker.start()
@@ -528,7 +530,7 @@ class ProcessorTests(unittest.TestCase):
             ])
         self.api.bodies = [self.sse(*calls, finish="tool_calls"), self.sse({"content": "Verified.\n"})]
         lines = []
-        with patch.dict(os.environ, {"LLM_STREAMING": "1", "BRAVE_API_KEY": "test", "WEB_TOOL_CALLS": "5"}), \
+        with patch.dict(os.environ, {"BRAVE_API_KEY": "test", "WEB_TOOL_CALLS": "5"}), \
              patch.object(processor.web_tools, "execute", return_value="evidence") as execute:
             self.assertEqual(processor.respond("Research", on_sentence=lines.append), "Verified.")
         self.assertEqual(execute.call_count, 5)
@@ -545,7 +547,7 @@ class ProcessorTests(unittest.TestCase):
         def execute(name, arguments):
             heard.append(f"<{name}>")
             return "results"
-        with patch.dict(os.environ, {"LLM_STREAMING": "0", "BRAVE_API_KEY": "test"}), \
+        with patch.dict(os.environ, {"BRAVE_API_KEY": "test"}), \
              patch.object(processor.web_tools, "execute", side_effect=execute):
             reply = processor.respond("What happened with the bill?", on_sentence=heard.append)
         self.assertEqual(reply, "According to NPR, it passed.")
@@ -562,7 +564,7 @@ class ProcessorTests(unittest.TestCase):
                 self.queue_messages({"content": None, "tool_calls": [self.tool_call(1)]},
                                     {"content": "Done.\n"})
                 heard = []
-                with patch.dict(os.environ, {"LLM_STREAMING": "0", "BRAVE_API_KEY": "test", **env}), \
+                with patch.dict(os.environ, {"BRAVE_API_KEY": "test", **env}), \
                      patch.object(processor.web_tools, "execute", return_value="results"):
                     processor.respond(question, on_sentence=heard.append)
                 self.assertEqual(heard, expected)
@@ -578,7 +580,7 @@ class ProcessorTests(unittest.TestCase):
         self.api.content_type = "text/event-stream"
         self.api.body = self.sse({"content": "Unfinished text"}, finish=None)
         lines = []
-        with patch.dict(os.environ, {"LLM_STREAMING": "1"}):
+        with patch.dict(os.environ, {}):
             result = processor.respond("Hello", on_sentence=lines.append)
         self.assertIn("stream ended before completion", result)
         self.assertEqual(" ".join(lines), result)
@@ -588,7 +590,7 @@ class ProcessorTests(unittest.TestCase):
         self.api.content_type = "text/event-stream"
         self.api.body = self.sse({"content": "Hello.\n"})
         lines = []
-        with patch.dict(os.environ, {"LLM_STREAMING": "1"}):
+        with patch.dict(os.environ, {}):
             with self.assertRaises(TaskCancelled):
                 processor.respond("Hello", on_sentence=lines.append,
                                   check=Mock(side_effect=[None, None, TaskCancelled("interrupted")]))
@@ -661,7 +663,7 @@ class ProcessorTests(unittest.TestCase):
         def sentence(text):
             lines.append(text)
             heard.set()
-        with patch.dict(os.environ, {'LLM_API': 'responses', 'LLM_STREAMING': '1'}):
+        with patch.dict(os.environ, {'LLM_API': 'responses'}):
             worker = threading.Thread(target=lambda: replies.append(processor.respond('Hello', on_sentence=sentence)))
             worker.start()
             try:
@@ -686,7 +688,7 @@ class ProcessorTests(unittest.TestCase):
             self.response_events({'type': 'response.output_text.delta', 'delta': 'Verified.\n'},
                                  {'type': 'response.completed', 'response': self.response_result('Verified.\n')})]
         lines = []
-        with patch.dict(os.environ, {'LLM_API': 'responses', 'LLM_STREAMING': '1', 'BRAVE_API_KEY': 'test', 'WEB_TOOL_CALLS': '5'}), \
+        with patch.dict(os.environ, {'LLM_API': 'responses', 'BRAVE_API_KEY': 'test', 'WEB_TOOL_CALLS': '5'}), \
              patch.object(processor.web_tools, 'execute', return_value='evidence') as execute:
             self.assertEqual(processor.respond('Research', on_sentence=lines.append), 'Verified.')
         execute.assert_called_once_with('web_search', '{"query":"facts"}')

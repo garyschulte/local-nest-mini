@@ -21,8 +21,9 @@ for line in sys.stdin:
     output.write_bytes(b"partial")
     if job["text"] == "die": sys.exit(3)
     if job["text"] == "wait": time.sleep(30)
+    if job["text"] == "slow": time.sleep(.5)
     output.write_bytes(b"RIFF" + bytes(64))
-    print(json.dumps({"ok": True, "engine": "Piper", "voice": job.get("voice")}), flush=True)
+    print(json.dumps({"ok": True, "id": job["id"], "engine": "Piper", "voice": job.get("voice")}), flush=True)
 '''
 
 
@@ -92,7 +93,9 @@ class ResidentTTSTests(unittest.TestCase):
         self.assertFalse(output.exists())
         self.assertIsNone(self.client.proc)
 
-    def test_cancel_active_generation_then_reuse_client(self):
+    def test_cancel_active_generation_keeps_the_worker_and_drops_its_late_audio(self):
+        self.client.warm()
+        pid = self.client.proc.pid
         output = self.root / "speech.wav"
         cancelled = threading.Event()
         errors = []
@@ -103,7 +106,7 @@ class ResidentTTSTests(unittest.TestCase):
 
         def run():
             try:
-                self.client.synthesize("wait", output, check=check)
+                self.client.synthesize("slow", output, check=check)
             except BaseException as exc:
                 errors.append(exc)
 
@@ -120,7 +123,13 @@ class ResidentTTSTests(unittest.TestCase):
         self.assertFalse(thread.is_alive())
         self.assertIsInstance(errors[0], TaskCancelled)
         self.assertFalse(output.exists())
-        self.client.synthesize("Recovered.", output)
+        recovered = self.root / "recovered.wav"
+        result = self.client.synthesize("Recovered.", recovered)  # skips the late reply
+        self.assertEqual(result["id"], 2)
+        self.assertEqual(self.client.proc.pid, pid)
+        self.assertTrue(recovered.is_file())
+        self.assertFalse(output.exists())  # the cancelled sentence's audio was deleted
+        self.assertEqual(self.client.abandoned, {})
 
     def test_cancelling_a_waiter_keeps_the_loaded_worker(self):
         self.client.warm()
