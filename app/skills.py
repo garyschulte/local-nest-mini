@@ -51,7 +51,8 @@ _SKILL_TASKS_KEPT = 256
 # Skill replies and alarms sound different from the language model, so you can
 # tell by ear which one answered: the same voice (SKILL_VOICE, default Alba,
 # the model's) shifted by SKILL_PITCH semitones. Positive is higher, negative lower; 0 is off.
-VOICE = os.environ.get("SKILL_VOICE", "alba").strip().lower()
+# Case is kept: Piper voice files are named like en_US-lessac-medium.
+VOICE = os.environ.get("SKILL_VOICE", "alba").strip()
 try:
     PITCH = float(os.environ.get("SKILL_PITCH", "3"))
 except ValueError:
@@ -78,7 +79,7 @@ def pitch_for(task_id) -> float:
 
 def voice_for(task_id):
     """The TTS voice for a task: VOICE for skill replies, else None (the default)."""
-    if VOICE and VOICE != "alba" and task_id and task_id in _SKILL_TASKS:
+    if VOICE and VOICE.lower() != "alba" and task_id and task_id in _SKILL_TASKS:
         return VOICE
     return None
 

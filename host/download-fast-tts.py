@@ -1,6 +1,7 @@
 """Prepare portable local assets; downloads happen only during setup."""
 
 import os
+import re
 from pathlib import Path
 import shutil
 from urllib.request import urlretrieve
@@ -44,9 +45,20 @@ for name in os.environ.get("FAST_TTS_EXTRA_VOICES", "marius").split(","):
 # Piper speaks English when its voice is here (FAST_TTS_ENGLISH=piper, the
 # default); Pocket above stays as the fallback. Voice names follow
 # rhasspy/piper-voices: <lang>_<REGION>-<name>-<quality>.
+# A Piper SKILL_VOICE is fetched too; a Pocket one (a plain name such as
+# marius) belongs in FAST_TTS_EXTRA_VOICES above.
 PIPER_REVISION = "v1.0.0"
-for voice in {os.environ.get("PIPER_VOICE", "en_GB-alba-medium").strip(),
-              *(v.strip() for v in os.environ.get("PIPER_EXTRA_VOICES", "").split(","))} - {""}:
+
+
+def piper_name(name):
+    """en_US-lessac-medium however it was capitalised (EN_US-..., en_us-...)."""
+    match = re.fullmatch(r"([A-Za-z]{2,3})_([A-Za-z]{2})-(.+)", name)
+    return f"{match[1].lower()}_{match[2].upper()}-{match[3]}" if match else name
+
+
+wanted = {os.environ.get("PIPER_VOICE", "en_GB-alba-medium"), os.environ.get("SKILL_VOICE", ""),
+          *os.environ.get("PIPER_EXTRA_VOICES", "").split(",")}
+for voice in sorted({piper_name(v.strip()) for v in wanted if v.strip().count("-") >= 2}):
     region, name, quality = voice.split("-", 2)
     base = (f"https://huggingface.co/rhasspy/piper-voices/resolve/{PIPER_REVISION}/"
             f"{region.split('_')[0]}/{region}/{name}/{quality}/{voice}.onnx")

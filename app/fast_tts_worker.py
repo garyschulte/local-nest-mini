@@ -44,7 +44,13 @@ def main():
             "tts_models", "model")
         russian.to("cpu")
 
+        def piper_name(name):
+            """en_US-lessac-medium however it was capitalised (EN_US-..., en_us-...)."""
+            match = re.fullmatch(r"([A-Za-z]{2,3})_([A-Za-z]{2})-(.+)", name)
+            return f"{match[1].lower()}_{match[2].upper()}-{match[3]}" if match else name
+
         def piper_files(name):
+            name = piper_name(name)
             model = assets / f"piper-{name}.onnx"
             config = Path(f"{model}.json")
             if re.fullmatch(r"[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)*", name) and model.is_file() and config.is_file():
@@ -52,7 +58,7 @@ def main():
             return None
 
         wanted = os.environ.get("FAST_TTS_ENGLISH", "piper").strip().lower()
-        piper_default = os.environ.get("PIPER_VOICE", "en_GB-alba-medium").strip()
+        piper_default = piper_name(os.environ.get("PIPER_VOICE", "en_GB-alba-medium").strip())
         use_piper = wanted == "piper" and piper_files(piper_default) is not None
         if wanted == "piper" and not use_piper:
             print(f"Piper voice {piper_default!r} is not installed in {assets}; using Pocket TTS",
@@ -72,6 +78,8 @@ def main():
         def english_voice(name):
             """A voice by name, loaded once; the default voice when it is not installed."""
             name = (name or default_voice).strip()
+            if use_piper:
+                name = piper_name(name)
             if name not in voices:
                 if use_piper:
                     files = piper_files(name)

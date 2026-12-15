@@ -95,7 +95,8 @@ class LiveTurns:
                 nonlocal local_audio_bytes, local_started, local_first, local_done
                 if local_started is None:
                     local_started = time.monotonic()
-                self.store.start(task_id, "tts", engine="Silero / Xenia" if lang == "ru" else "Pocket / Alba")
+                # synthesize() records the engine the speech worker actually used.
+                self.store.start(task_id, "tts")
                 audio = self.speak_pcm(text, lang, task_id)
                 local_audio_bytes += len(audio)
                 local_done = time.monotonic()
@@ -170,13 +171,12 @@ class LiveTurns:
                                   metrics=voice.metrics["process"])
                 self.store.finish(task_id, "tts", engine=engine, metrics=voice.metrics["tts"])
             else:
-                engine = "Silero / Xenia" if lang == "ru" else "Pocket / Alba"
                 self.store.finish(task_id, "process", response=reply, lang=lang)
                 metrics = {"local": True, **local_peaks, "audio_seconds": local_audio_bytes / 48000}
                 if local_started is not None:
                     metrics.update(first_chunk_seconds=local_first - local_started,
                                    total_seconds=local_done - local_started)
-                self.store.finish(task_id, "tts", engine=engine, metrics=metrics)
+                self.store.finish(task_id, "tts", metrics=metrics)
             stage = "output"
             result = stream.close()
             check()

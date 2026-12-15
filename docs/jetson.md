@@ -883,14 +883,18 @@ logged.
 | `SKILL_PITCH` | `3` | semitones; positive is higher, negative lower, `0` turns it off. Beyond about ±5 it starts to sound processed |
 | `SKILL_VOICE` | `alba` | a different voice for skills instead (combines with the pitch): a Piper voice name such as `en_GB-northern_english_male-medium`, or with Pocket a Pocket voice such as `marius` |
 
-To use another voice, fetch it with the TTS models (only missing files are
-downloaded):
+A Piper voice only works when Piper is the English engine, and a Pocket
+voice only with Pocket. Piper names can be written in any case
+(`EN_US-lessac-medium` works). To use another voice, fetch it with the TTS
+models (only missing files are downloaded). The download doesn't read `.env`,
+so pass the voice in:
 
 ```sh
-docker run --rm -v "$PWD:/repo" localhost/local-nest-mini:jetson \
+docker run --rm -e SKILL_VOICE=en_US-lessac-medium -v "$PWD:/repo" localhost/local-nest-mini:jetson \
   fast-tts-python -I /repo/host/download-fast-tts.py
 ```
 
+A Piper `SKILL_VOICE` is fetched along with `PIPER_VOICE`.
 `PIPER_EXTRA_VOICES` (comma list, empty by default) chooses extra Piper voices
 to fetch, and `FAST_TTS_EXTRA_VOICES` (default `marius`) extra Pocket voices.
 The other Pocket voices include `javert`, `jean`, `fantine`, `cosette`,
