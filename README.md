@@ -128,10 +128,49 @@ uses Responses. Responses requests set `store=false` and carry reasoning and
 tool output items through each tool round within the response. Final text and
 sentence streaming use the same history and playback paths with either API.
 
-Set `KEENABLE_API_KEY` in `.env` to enable Keenable `web_search` and
+### Web search
+
+The model can look things up through function tools. Ollama is only told that
+a `web_search` tool exists; when the model calls it, the assistant makes the
+request with the key from `.env` and returns the results. The key never
+reaches the model, and only the search query leaves the house.
+
+**Brave Search** (recommended for voice): set `BRAVE_API_KEY` in `.env`. The
+model gets up to three tools (`app/brave.py`), and no page is ever fetched:
+
+| Tool | Brave endpoint | Returns |
+| --- | --- | --- |
+| `web_search` | LLM Context | the passages of the top pages most relevant to the query, within `BRAVE_CONTEXT_TOKENS`. If the plan lacks LLM Context (or `BRAVE_CONTEXT=0`), plain web search: titles, links and snippets |
+| `news_search` | News | recent articles with their age and source, from the past week (past month if that finds nothing) |
+| `local_search` (opt-in) | Place Search | businesses near the speaker: address, phone, rating, today's hours, and whether it is open now (worked out here, in the place's time zone, since the model doesn't know the time) |
+
+`local_search` searches around `WEATHER_LOCATION` (or `WEATHER_LATITUDE` and
+`WEATHER_LONGITUDE`), so it sends those coordinates to Brave; it is off unless
+`BRAVE_LOCAL=1`. Each answer may search at most **two** times in all. A search
+the plan or key doesn't include is reported to the model as such, and the log
+has a `web_tool` line for each search (without the query).
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `BRAVE_API_KEY` | | your Brave Search API key; turns Brave on |
+| `WEB_SEARCH` | `auto` | `brave`, `keenable` or `off`; `auto` prefers Brave when both keys are set |
+| `WEB_TOOL_CALLS` | 2 (Brave), 5 (Keenable) | tool calls allowed per answer |
+| `BRAVE_CONTEXT` | 1 | `web_search` uses LLM Context; 0 for plain web search |
+| `BRAVE_CONTEXT_TOKENS` | 1536 | LLM Context budget (1024–32768); more is slower on the Jetson |
+| `BRAVE_NEWS` | 1 | offer `news_search` |
+| `BRAVE_LOCAL` | 0 | offer `local_search` (sends your coordinates) |
+| `BRAVE_LOCAL_RADIUS` | 25000 | metres around home to favour |
+| `BRAVE_RESULTS`, `BRAVE_LOCAL_RESULTS` | 5, 5 | pages or places per search |
+| `BRAVE_COUNTRY`, `BRAVE_LANGUAGE` | | Brave's `country` and `search_lang`, e.g. `US` and `en` |
+| `BRAVE_TIMEOUT` | 8 | seconds |
+
+The model must support tools: `ollama show <model>` lists `tools` under
+Capabilities.
+
+**Keenable**: set `KEENABLE_API_KEY` in `.env` to enable Keenable `web_search` and
 `read_web_page`, matching the web tools in `context-tg`. The assistant can search
 for current facts and read relevant sources before giving a spoken answer.
-Each response has a hard limit of **five tool calls total**, including page
+Each response has a hard limit of **five tool calls total** (`WEB_TOOL_CALLS`), including page
 reads, failed calls and calls in the same batch. Once exhausted, the model gets
 one final request with tool use disabled. The next user message starts a fresh
 allowance. Tool results are limited to 16 KB each and stay within the current

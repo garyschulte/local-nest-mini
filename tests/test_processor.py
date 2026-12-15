@@ -438,6 +438,20 @@ class ProcessorTests(unittest.TestCase):
             self.assertEqual(self.api.requests[6]["body"]["tool_choice"], "auto")
             self.assertEqual(len(processor._history), 4)
 
+    def test_brave_offers_search_only_and_allows_two_calls(self):
+        rounds = [{"content": None, "tool_calls": [self.tool_call(i)]} for i in range(2)]
+        self.queue_messages(*rounds, {"content": "From the snippets."})
+        with patch.dict(os.environ, {"BRAVE_API_KEY": "test", "KEENABLE_API_KEY": "", "BRAVE_LOCAL": "0"}), \
+             patch.object(processor.web_tools, "execute", return_value="snippets") as execute:
+            self.assertEqual(processor.respond("Who won last night?"), "From the snippets.")
+        self.assertEqual(execute.call_count, 2)
+        first, final = self.api.requests[0]["body"], self.api.requests[-1]["body"]
+        self.assertEqual([t["function"]["name"] for t in first["tools"]], ["web_search", "news_search"])
+        self.assertIn("at most two times", first["messages"][0]["content"])
+        self.assertNotIn("read_web_page", first["messages"][0]["content"])
+        self.assertEqual(final["tool_choice"], "none")
+        self.assertIn("two-tool limit", final["messages"][-1]["content"])
+
     def test_tool_budget_counts_each_call_in_an_oversized_batch(self):
         self.queue_messages({"content": None, "tool_calls": [self.tool_call(i) for i in range(8)]},
                             {"content": "Answer from five searches"})

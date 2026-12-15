@@ -819,6 +819,36 @@ library", "from my music") or **"on Pandora"** to use only that one:
 station commands are Pandora only. Without a Pandora login, "play some
 music" shuffles the library.
 
+### The news
+
+"Play the news" plays the newest episode of a news podcast, through the same
+player as music: the Jetson fetches the feed and downloads the episode, then
+casts it, so the speakers never reach the internet themselves.
+
+| Say | Plays |
+| --- | --- |
+| "play the news" / "what's the news" / "give me the headlines" / "play NPR" | NPR News Now (about five minutes, updated hourly) |
+| "play the BBC news" / "play BBC" / "play the World Service news" | the BBC Global News Podcast (about 25 minutes, twice a day) |
+| "play all the news" / "give me a news roundup" | each feed in turn |
+
+Next, pause, resume, stop and "what's playing" work as for music ("This is NPR
+News Now: 3am ET, published ten minutes ago."), and the news pauses while you
+talk. It needs `PLAYER_ENABLED=1`. Questions about the news, like "what's the
+news about the Seahawks", go to the assistant (and its `news_search` with
+Brave).
+
+The feeds are set by `NEWS_FEEDS`, `name=url` pairs, comma separated, with the
+first as the default for "play the news". The name is what you say ("play the
+NPR news"). Empty turns the news off.
+
+```sh
+NEWS_FEEDS=npr=https://feeds.npr.org/500005/podcast.xml,bbc=https://podcasts.files.bbci.co.uk/p02nq0gn.rss
+```
+
+The BBC no longer publishes its two-minute news summary as a podcast; the
+Global News Podcast is its current news feed. Any podcast feed works, so a
+shorter bulletin can replace it.
+
 ### Time and date
 
 | Say | Answer |
@@ -974,6 +1004,7 @@ with <topic>" gives the phrases for one topic and what they do.
 | timers and reminders | timer, reminder, alarm |
 | volume | sound, mute |
 | the time and date | time, date, clock |
+| the news (listed once `PLAYER_ENABLED=1`, unless `NEWS_FEEDS` is empty) | news, headlines, npr, bbc |
 | the weather (listed once `WEATHER_LOCATION` or `WEATHER_LATITUDE` is set) | forecast, weather forecast, rain, temperature |
 | your command history | command history, recent commands, my commands |
 | music (listed once `PANDORA_USER` or `DLNA_URL` is set) | pandora, radio, songs, stations, library, my music |

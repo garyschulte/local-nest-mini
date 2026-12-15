@@ -11,7 +11,7 @@ write a poem" still reaches it.
 import os
 import re
 
-from . import skills
+from . import skills, web_tools
 
 _TOPICS = {}     # key -> (title, detail: text, or a function returning it)
 _HIDDEN = set()  # topics reachable by name but not listed in the overview
@@ -115,10 +115,20 @@ add("weather", "the weather",
                 or os.environ.get("WEATHER_LATITUDE", "").strip()))
 
 
+add("news", "the news",
+    "Say play the news for the latest NPR News Now, about five minutes. "
+    "Say play the BBC news for the BBC's Global News Podcast, or play all the news for both, one after the other. "
+    "While it plays, say next, pause, resume, or stop. Ask what's playing to hear how recent it is.",
+    aliases=("news", "headlines", "npr", "bbc", "news bulletin", "news podcast"),
+    listed=bool(os.environ.get("NEWS_FEEDS", "x").strip())
+    and os.environ.get("PLAYER_ENABLED", "0").lower() in {"1", "true", "yes"})
+
+
 def _questions():
     voice = skill_voice()
     return ("Anything that is not a built-in command goes to the assistant, which runs on this "
-            "computer, offline. "
+            + ("computer, and can search the web for news and recent facts. " if web_tools.available()
+               else "computer, offline. ")
             + (f"It answers in my normal voice, and built-in commands answer in {voice}. " if voice else "")
             + "If the assistant says it can't do something like set a timer, "
               "say the command again plainly.")

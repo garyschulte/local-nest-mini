@@ -599,8 +599,8 @@ class Session:
         for _ in range(MAX_FAILURES):
             track = self._take()
             if track is None:
-                if getattr(self.station, "is_library", False):
-                    with self.lock:  # The album or list has ended.
+                if getattr(self.station, "is_library", False) or getattr(self.station, "finite", False):
+                    with self.lock:  # The album, list or news has ended.
                         self.desired = "stopped"
                     log("music_finished", speaker=self.speaker or "default", source=self.station.name)
                     return
@@ -686,6 +686,8 @@ class Music:
         return path, self.url_for(path), CONTENT_TYPES[path.suffix]
 
     def playlist(self, station):
+        if getattr(station, "is_news", False):
+            return [Track(episode, station.name, fetch=self.fetch) for episode in station.take()]
         if getattr(station, "is_library", False):
             return [Track(_SongItem(song), station.name, fetch=self.fetch) for song in station.take()]
         return [Track(item, station.name, fetch=self.fetch) for item in self.pandora.playlist(station)
@@ -943,7 +945,7 @@ def _feedback(positive):
     if session is None:
         return None  # "I like it" is just conversation without music.
     track = session.current
-    if getattr(session.station, "is_library", False):
+    if getattr(session.station, "is_library", False) or getattr(session.station, "is_news", False):
         return "Thumbs up and down only work on Pandora."
     if track is None or track.is_ad:
         return "There's no song to rate right now."
@@ -1151,6 +1153,8 @@ def _add_seed(match, text):
             if session is None:
                 return NOTHING
             station = session.station
+        if getattr(station, "is_news", False):
+            return "That's the news, not a Pandora station."
         if getattr(station, "is_library", False):
             return "This is your own music, not a Pandora station."
         if getattr(station, "is_quickmix", False):
@@ -1183,6 +1187,8 @@ def _delete_station(match, text):
             station = session.station
         else:
             return NOTHING
+        if getattr(station, "is_news", False):
+            return "That's the news, not a Pandora station. Nothing was deleted."
         if getattr(station, "is_library", False):
             return "This is your own music, not a Pandora station. Nothing was deleted."
         if getattr(station, "is_quickmix", False):

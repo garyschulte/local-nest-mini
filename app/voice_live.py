@@ -43,7 +43,7 @@ class VoiceLive:
         self.lang, self.check = lang, check
         self.metrics = {}
         self.timeout = websocket.WebSocketTimeoutException
-        self.tools = web_tools.TOOL_DEFINITIONS if web_tools.available() else []
+        self.tools = web_tools.definitions()
         self.ws = websocket.create_connection(
             endpoint_url(), header={"api-key": os.environ["LLM_API_KEY"]},
             timeout=5, suppress_origin=True,
@@ -61,7 +61,7 @@ class VoiceLive:
                 },
                 "turn_detection": None,
                 "voice": {"type": "azure-standard", "name": AZURE_VOICE},
-                "instructions": processor.SYSTEM_PROMPT + (processor.TOOL_INSTRUCTIONS if self.tools else ""),
+                "instructions": processor.SYSTEM_PROMPT + (processor.tool_instructions() if self.tools else ""),
             }
             if effort := os.environ.get("LLM_REASONING_EFFORT"):
                 settings["reasoning_effort"] = effort
@@ -128,14 +128,14 @@ class VoiceLive:
                     raise RuntimeError("Azure Voice Live transcription failed")
 
     def respond(self, lang, *, on_audio, on_tool):
-        tools_left = processor.MAX_TOOL_CALLS if self.tools else 0
+        tools_left = processor.max_tool_calls() if self.tools else 0
         announced = False
         settings = {"modalities": ["text", "audio"]}
         if lang == "ru":
             instructions = processor.SYSTEM_PROMPT.replace(
                 processor.LOCAL_SPEECH_RULES, MULTILINGUAL_SPEECH_RULES)
             if self.tools:
-                instructions += processor.TOOL_INSTRUCTIONS
+                instructions += processor.tool_instructions()
             settings.update(voice=RUSSIAN_VOICE, instructions=instructions)
         self.metrics = getattr(self, "metrics", {})
         entries = []

@@ -42,7 +42,7 @@ class VoiceLiveTests(unittest.TestCase):
                 "style": "narrator",
             })
             self.assertIn("original spelling and script", request["instructions"])
-            self.assertIn(processor.TOOL_INSTRUCTIONS, request["instructions"])
+            self.assertIn(processor.tool_instructions(), request["instructions"])
             self.assertNotIn(processor.LOCAL_SPEECH_RULES, request["instructions"])
 
     def test_english_uses_azure_audio_and_transcript(self):

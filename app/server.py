@@ -27,7 +27,7 @@ from .omnivoice_tts import MODEL as OMNIVOICE_MODEL_NAME
 from .player import PLAYER, player_for
 from . import processor
 from .processor import history_state, remember_speaker, reset_history, respond, streaming_enabled
-from . import clock, commands, help_topics, music, skills, timers, volume, weather  # noqa: F401  (they register skills)
+from . import clock, commands, help_topics, music, news, skills, timers, volume, weather  # noqa: F401  (they register skills)
 from .reply_stream import ReplyStreams
 from .omnivoice_stream import NativeStreamError, stream_lines
 from .tasks import TASKS, TaskCancelled
