@@ -84,6 +84,11 @@ details[open]>summary>.what{white-space:normal}
 .history-item .err{margin:0 20px 16px}
 .history-actions{padding:12px 20px}
 .history-actions[hidden]{display:none}
+.context-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;border-bottom:1px solid var(--card-line)}
+.context-actions .hint{margin:0}
+.context-stats{padding:12px 20px;color:var(--muted);font-size:13px;border-bottom:1px solid var(--card-line)}
+.context-stats b{color:inherit;font-weight:600}
+.role{flex:none;min-width:5.5em;color:var(--muted);font-size:13px;text-transform:capitalize}
 pre{margin:0;padding:4px 20px 16px;color:var(--muted);font:12.5px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
 @keyframes spin{to{transform:rotate(360deg)}}
 @keyframes breathe{50%{box-shadow:0 0 0 7px rgba(95,212,160,0)}}
@@ -116,6 +121,11 @@ pre{margin:0;padding:4px 20px 16px;color:var(--muted);font:12.5px/1.55 ui-monosp
     <summary id="history-toggle">Pipeline history</summary>
     <div id="history-list" class="history-list"></div>
     <div id="history-actions" class="history-actions" hidden><button id="history-more" class="btn">Load older requests</button></div>
+  </details></section>
+  <section><details id="context" class="card history">
+    <summary id="context-toggle">Conversation context</summary>
+    <div class="history-list"><div class="history-actions context-actions"><button class="btn" id="context-compact">Compact</button><button class="btn" id="context-reset">Reset</button><span id="context-notice" class="hint" role="status"></span></div>
+    <div id="context-body"></div></div>
   </details></section>
   <section><h2>Recent requests</h2><div id="requests" class="card"></div></section>
 </main>
@@ -293,6 +303,38 @@ async function loadHistory(before=null){
   }
 }
 
+const contextState={open:new Set(),last:"",loading:false};
+function contextLabel(m){return m.kind==="instructions"?"instructions":m.kind==="summary"?"summary":m.role}
+function renderContext(c){
+  const body=$("context-body");
+  const ago=c.last_turn?Math.round(Date.now()/1000-c.last_turn):null;
+  const when=ago===null?"":ago<90?`${ago} s ago`:ago<5400?`${Math.round(ago/60)} min ago`:`${Math.round(ago/3600)} h ago`;
+  const stats=`<div class="context-stats"><b>${c.messages}</b> messages (${c.exchanges} exchanges) · `
+    +`about <b>${c.tokens}</b> tokens${c.tokens_measured?"":" (estimated)"}${c.context_window?` of ${c.context_window}`:""} · `
+    +`compacts past ${c.limit}, keeping ${c.keep} · summary ${c.summary?`${c.summary.length} chars`:"none"}`
+    +`${c.summarising?" · summarising now":""}${when?` · last question ${when}`:""}`
+    +`${c.idle_now?` · idle: ${esc(c.idle_action)} pending`:""}</div>`;
+  const items=(c.sent||[]).map((m,i)=>{
+    const key=`${i}:${m.kind}`,text=String(m.content??"");
+    const open=contextState.open.has(key);
+    return `<details class="history-item" data-context-key="${esc(key)}"${open?" open":""}><summary>${icon("chevron-right","chevron")}<span class="role">${esc(contextLabel(m))}</span><span class="what">${esc(text.split("\n").find(l=>l.trim())||"")}</span><span class="when">${text.length} chars</span></summary><pre>${esc(text)}</pre></details>`;
+  }).join("");
+  body.innerHTML=stats+(items||`<div class="empty" role="status">The conversation is empty.</div>`);
+  body.querySelectorAll("details[data-context-key]").forEach(d=>d.addEventListener("toggle",()=>{
+    d.open?contextState.open.add(d.dataset.contextKey):contextState.open.delete(d.dataset.contextKey)}));
+}
+async function loadContext(){
+  if(contextState.loading||!$("context").open)return;
+  contextState.loading=true;
+  try{
+    const response=await fetch("api/context");
+    if(!response.ok)throw new Error("Could not read the conversation context.");
+    const c=await response.json(),text=JSON.stringify(c);
+    if(text!==contextState.last){contextState.last=text;renderContext(c)}
+  }catch(error){contextState.last="";$("context-body").innerHTML=`<div class="empty" role="status">${esc(error.message)}</div>`}
+  finally{contextState.loading=false}
+}
+
 async function api(path,body){
   const response=await fetch(path,{method:"POST",body});
   const data=await response.json();
@@ -425,6 +467,26 @@ $("refresh").innerHTML=icon("refresh-cw");
 $("history-toggle").insertAdjacentHTML("afterbegin",icon("chevron-right","chevron"));
 $("history").addEventListener("toggle",()=>{if($("history").open)loadHistory()});
 $("history-more").onclick=()=>loadHistory(historyState.next);
+$("context-toggle").insertAdjacentHTML("afterbegin",icon("chevron-right","chevron"));
+async function contextAction(name,busy){
+  const notice=$("context-notice"),buttons=[$("context-compact"),$("context-reset")];
+  buttons.forEach(b=>b.disabled=true);notice.textContent=busy;
+  try{
+    const response=await fetch(`api/context/${name}`,{method:"POST"});
+    const result=await response.json().catch(()=>({}));
+    if(!response.ok)throw new Error(result.error||`Could not ${name} the conversation.`);
+    notice.textContent=name==="reset"?`Forgot ${result.forgotten} messages and the summary.`
+      :result.folded?`Folded ${result.folded/2} exchanges into the summary${result.kept?`, kept the last ${result.kept/2}`:""}.`
+      :"There's nothing to compact yet.";
+  }catch(error){notice.textContent=error.message}
+  finally{buttons.forEach(b=>b.disabled=false);contextState.last="";await loadContext()}
+}
+$("context-compact").onclick=()=>contextAction("compact","Summarising…");
+$("context-reset").onclick=()=>{
+  if(confirm("Forget the whole conversation, including the summary? This can't be undone."))
+    contextAction("reset","Forgetting…");
+};
+$("context").addEventListener("toggle",()=>{if($("context").open){contextState.last="";loadContext()}});
 $("test").innerHTML=icon("flask-conical")+"Test";
 $("test").onclick=async()=>{
   $("test").disabled=true;$("test-notice").textContent="";
@@ -434,6 +496,7 @@ $("test").onclick=async()=>{
 };
 setPause(false);
 setInterval(()=>{if(!state.paused)refresh()},1500);
+setInterval(()=>{if(!state.paused)loadContext()},5000);
 </script>
 </body>
 </html>

@@ -52,6 +52,9 @@ class MonitorHandler(BaseHTTPRequestHandler):
     store = None
     control = CONTROL
     test_pipeline = None
+    # The model's conversation: .snapshot() (processor.context_snapshot), .compact()
+    # (processor.compact_conversation) and .reset() (processor.reset_history).
+    context = None
     max_body = 32 * 1024 * 1024
     log_path = Path("data/logs/proxy-events.jsonl")
 
@@ -105,6 +108,12 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 self._json(200, history.page(before=before))
             except (sqlite3.Error, OSError, ValueError):
                 self._json(503, {"error": "Could not read pipeline history"})
+            return
+        if path == "/api/context":
+            if self.context is None:
+                self._json(503, {"error": "Conversation context unavailable"})
+                return
+            self._json(200, self.context.snapshot())
             return
         if path == "/api/requests":
             self._json(200, {"requests": _recent_requests(self.log_path)})
@@ -160,6 +169,23 @@ class MonitorHandler(BaseHTTPRequestHandler):
             except (ValueError, RuntimeError) as exc:
                 self._json(400, {"error": str(exc)})
             return
+        if path in {"/api/context/compact", "/api/context/reset"}:
+            if self.context is None:
+                self._json(503, {"error": "Conversation context unavailable"})
+                return
+            if path.endswith("/reset"):
+                self._json(200, {"forgotten": self.context.reset()})
+                return
+            try:
+                folded, kept = self.context.compact()
+            except Exception as exc:
+                self._json(502, {"error": f"Could not write the summary, so nothing changed: {str(exc)[-300:]}"})
+                return
+            if folded is None:
+                self._json(409, {"error": "The conversation changed while summarising; nothing was compacted."})
+                return
+            self._json(200, {"folded": folded, "kept": kept})
+            return
         prefix = "/api/tasks/"
         suffix = "/interrupt"
         if path.startswith(prefix) and path.endswith(suffix):
@@ -175,11 +201,11 @@ class MonitorHandler(BaseHTTPRequestHandler):
 
 def start_monitor(store, *, host: str, port: int, log_path: Path,
                   test_pipeline=None, max_body=32 * 1024 * 1024,
-                  control=CONTROL) -> ThreadingHTTPServer:
+                  control=CONTROL, context=None) -> ThreadingHTTPServer:
     handler = type("BoundMonitorHandler", (MonitorHandler,), {
         "store": store, "log_path": log_path,
         "test_pipeline": test_pipeline, "max_body": max_body,
-        "control": control,
+        "control": control, "context": context,
     })
     server = ThreadingHTTPServer((host, port), handler)
     thread = threading.Thread(target=server.serve_forever, name="task-monitor", daemon=True)

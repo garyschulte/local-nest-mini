@@ -161,6 +161,27 @@ class ProcessorTests(unittest.TestCase):
         self.assertFalse(state["summarising"])
         self.assertEqual(state["limit"], processor.HISTORY_LIMIT)
 
+    def test_context_snapshot_lists_what_the_model_is_sent(self):
+        processor.respond("Remember this")
+        processor._summary = "notes about earlier"
+        snapshot = processor.context_snapshot()
+        self.assertEqual([m["kind"] for m in snapshot["sent"]],
+                         ["instructions", "summary", "message", "message"])
+        self.assertEqual(snapshot["sent"][0]["content"], processor.SYSTEM_PROMPT)
+        self.assertEqual(snapshot["sent"][2], {"role": "user", "kind": "message", "content": "Remember this"})
+        self.assertEqual((snapshot["messages"], snapshot["exchanges"]), (2, 1))
+        self.assertFalse(snapshot["idle_now"])
+
+    def test_compact_conversation_keeps_the_newest(self):
+        self.assertEqual(processor.compact_conversation(), (0, 0))
+        with patch.object(processor, "HISTORY_KEEP", 2), \
+                patch.object(processor, "_summarize", return_value="short notes"):
+            for turn in range(3):
+                processor.respond(f"question {turn}")
+            self.assertEqual(processor.compact_conversation(), (4, 2))
+        self.assertEqual(processor._summary, "short notes")
+        self.assertEqual(len(processor._history), 2)
+
     def test_failed_summary_falls_back_to_truncation(self):
         with patch.object(processor, "HISTORY_LIMIT", 4), \
                 patch.object(processor, "HISTORY_KEEP", 2):

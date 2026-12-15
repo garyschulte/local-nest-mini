@@ -11,6 +11,7 @@ import threading
 import tempfile
 import time
 import traceback
+from types import SimpleNamespace
 import urllib.request
 import uuid
 import wave
@@ -26,7 +27,7 @@ from .omnivoice_tts import MODEL as OMNIVOICE_MODEL_NAME
 from .player import PLAYER, player_for
 from . import processor
 from .processor import history_state, remember_speaker, reset_history, respond, streaming_enabled
-from . import clock, commands, help_topics, music, skills, timers, volume  # noqa: F401  (they register skills)
+from . import clock, commands, help_topics, music, skills, timers, volume, weather  # noqa: F401  (they register skills)
 from .reply_stream import ReplyStreams
 from .omnivoice_stream import NativeStreamError, stream_lines
 from .tasks import TASKS, TaskCancelled
@@ -761,6 +762,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/memory":
             self._json(200, {**history_state(), "skills": skills.names()})
             return
+        if path == "/context":
+            # What the model is sent before the next question, word for word.
+            self._json(200, processor.context_snapshot())
+            return
         if path == "/commands":
             # The in-memory command log, oldest first; ?minutes=5 or ?last=3 narrows it.
             query = parse_qs(urlparse(self.path).query)
@@ -823,7 +828,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._json(200, {
             "service": "local-nest-mini processor",
-            "endpoints": ["/health", "/models", "/process", "/transcribe", "/turn", "/speak", "/answer", "/task/start", "/task/output", "/tasks"],
+            "endpoints": ["/health", "/models", "/memory", "/context", "/process", "/transcribe", "/turn", "/speak", "/answer", "/task/start", "/task/output", "/tasks"],
         })
 
     def do_POST(self):
@@ -1039,7 +1044,10 @@ def main():
         tests = TestPipeline(TASKS, transcribe=transcribe_audio, respond=respond,
                              synthesize=synthesize, urls=tts_urls, player=PLAYER, data_dir=DATA_DIR)
         monitor = start_monitor(TASKS, host=MONITOR_HOST, port=MONITOR_PORT,
-                                log_path=LOG_PATH, test_pipeline=tests, max_body=MAX_BODY)
+                                log_path=LOG_PATH, test_pipeline=tests, max_body=MAX_BODY,
+                                context=SimpleNamespace(snapshot=processor.context_snapshot,
+                                                        compact=processor.compact_conversation,
+                                                        reset=reset_history))
         print(f"monitor listening on {MONITOR_HOST}:{monitor.server_port}", flush=True)
     server = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), Handler)
     warm_cast = voice_live_enabled() or OUTPUT_MODE == "cast" or _streams_native_reply(acknowledged=True)

@@ -247,8 +247,12 @@ Services, all on host networking:
 `nest-assistant` reports unhealthy (`/health` → `native_template: false`) and
 `nest-s3`/`nest-proxy` never start.
 
-The monitor at `http://<jetson>:53412` shows per-stage timings and history. It
-has **no authentication** and is exposed on the LAN; set
+The monitor at `http://<jetson>:53412` shows per-stage timings and history.
+Its **Conversation context** panel shows exactly what the model is sent before
+each question (instructions, summary, then every held message, each
+expandable), how many tokens that is, and has **Compact** and **Reset**
+buttons, the same as saying "compact the conversation" and "forget this
+conversation". It has **no authentication** and is exposed on the LAN; set
 `MONITOR_HOST: 127.0.0.1` in the compose file and use an SSH tunnel if that
 matters. Its microphone test needs HTTPS or `localhost`, so it only works
 through the tunnel.
@@ -864,6 +868,45 @@ The other Pocket voices include `javert`, `jean`, `fantine`, `cosette`,
 default voice. The task's `tts` engine in the monitor names the
 voice used.
 
+### Weather
+
+`app/weather.py` answers weather questions from
+[Open-Meteo](https://open-meteo.com), which needs no account or API key. Set
+where the speakers are in `.env`:
+
+```sh
+WEATHER_LOCATION=Springfield, Illinois   # a town; "town, state" or "town, country" picks the right one
+# or, instead, coordinates:
+# WEATHER_LATITUDE=39.80
+# WEATHER_LONGITUDE=-89.64
+```
+
+| Say | Answer |
+| --- | --- |
+| "what's the weather" / "how's the weather" / "weather" | now, then today's high, low and chance of rain |
+| "what's the weather right now" / "what's it like outside" | now only |
+| "what's the weather tomorrow" / "tomorrow's forecast" / "on Saturday" / "this weekend" / "this week" / "tonight" | that day or those days |
+| "will it rain tomorrow" / "is it going to snow this weekend" / "do I need an umbrella" | yes, maybe or probably not, with the chance |
+| "is it raining" / "is it snowing" | what's falling now |
+| "how cold is it outside" / "what's the temperature" / "what's the high tomorrow" / "how warm will it be on Friday" | temperatures |
+| any of these with "in Paris" / "for Chicago" | the same for that place |
+
+A sample: "It's forty one degrees and partly cloudy, but it feels like thirty
+four. Today's high is fifty and the low thirty two, and a forty percent chance
+of rain."
+
+- **Units.** Fahrenheit (and mph for the "windy" threshold) when the location
+  is in the United States, Celsius elsewhere. With coordinates there is no
+  country, so it's Celsius; set `WEATHER_UNITS=fahrenheit` or `celsius` to
+  choose. Other places are given in your units, too.
+- **Network.** This is the one built-in command that needs the internet. It
+  sends Open-Meteo the location's coordinates, or the place name to look up,
+  and nothing else. The forecast is cached for `WEATHER_CACHE_MINUTES` (10).
+  If Open-Meteo can't be reached within `WEATHER_TIMEOUT` seconds (6), the
+  speaker says so and the log has `weather_failed`.
+- **Forecasts** cover today and the next six days. "Next Saturday" is the
+  first Saturday after today.
+
 ### Voice commands (skills)
 
 `app/skills.py` answers whole utterances locally, before the model is asked.
@@ -884,19 +927,19 @@ is not.
 Add your own in a module and name it in `SKILL_MODULES`:
 
 ```python
-# mystuff/weather.py
+# mystuff/garage.py
 import json, urllib.request
 from app import skills
 
-@skills.skill("weather", r"(what's|what is|how's|how is) the weather( like)?( today)?")
-def weather(match, text):
-    with urllib.request.urlopen("http://127.0.0.1:8080/now", timeout=3) as reply:
-        now = json.load(reply)
-    return f"It is {now['temp']} degrees and {now['sky']}."
+@skills.skill("garage", r"is the garage (door )?(open|closed|shut)")
+def garage(match, text):
+    with urllib.request.urlopen("http://127.0.0.1:8080/garage", timeout=3) as reply:
+        state = json.load(reply)
+    return f"The garage door is {state['door']}."
 ```
 
 ```sh
-SKILL_MODULES=mystuff.weather
+SKILL_MODULES=mystuff.garage
 ```
 
 The handler returns the words to speak, or `None` to decline so the model
@@ -921,6 +964,7 @@ with <topic>" gives the phrases for one topic and what they do.
 | timers and reminders | timer, reminder, alarm |
 | volume | sound, mute |
 | the time and date | time, date, clock |
+| the weather (listed once `WEATHER_LOCATION` or `WEATHER_LATITUDE` is set) | forecast, weather forecast, rain, temperature |
 | your command history | command history, recent commands, my commands |
 | music (listed once `PANDORA_USER` or `DLNA_URL` is set) | pandora, radio, songs, stations, library, my music |
 | the conversation memory | memory, conversation, context, history, compact, summary |
@@ -944,8 +988,8 @@ command. A skill module of your own can add a topic:
 
 ```python
 from app import help_topics
-help_topics.add("weather", "the weather", "Ask what's the weather, or will it rain tomorrow.",
-                aliases=("forecast", "rain"))
+help_topics.add("garage", "the garage", "Ask is the garage door open.",
+                aliases=("garage door", "door"))
 ```
 
 ### Command history
@@ -1052,6 +1096,9 @@ Or over HTTP:
 
 ```sh
 curl -s localhost:8099/memory | jq            # messages, summary, settings, tokens, context_window
+curl -s localhost:8099/context | jq '.sent[] | {kind, role, content}'   # what the model is sent, in order
+curl -s -X POST localhost:53412/api/context/compact   # same as "compact the conversation"
+curl -s -X POST localhost:53412/api/context/reset     # same as "forget this conversation"
 curl -s localhost:8099/reset -X POST -d '{}'  # forget everything
 ```
 

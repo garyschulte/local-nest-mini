@@ -229,6 +229,34 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(self.request(f"/api/tests/{nest['id']}/recording", b"audio")[0], 400)
         self.assertEqual(self.request("/api/tests/missing/audio")[0], 404)
 
+    def test_conversation_context_view_compact_and_reset(self):
+        context = Mock()
+        context.snapshot.return_value = {"messages": 2, "sent": [{"role": "user", "content": "hi"}]}
+        context.compact.return_value = (4, 2)
+        context.reset.return_value = 6
+        server = start_monitor(self.store, host="127.0.0.1", port=0, log_path=self.root / "events",
+                               control=self.control, context=context)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.base = f"http://127.0.0.1:{server.server_port}"
+        status, body = self.request("/api/context")
+        self.assertEqual((status, json.loads(body)["sent"][0]["content"]), (200, "hi"))
+        status, body = self.request("/api/context/compact", b"")
+        self.assertEqual((status, json.loads(body)), (200, {"folded": 4, "kept": 2}))
+        context.compact.side_effect = RuntimeError("model down")
+        status, body = self.request("/api/context/compact", b"")
+        self.assertEqual(status, 502)
+        self.assertIn("nothing changed", json.loads(body)["error"])
+        context.compact.side_effect, context.compact.return_value = None, (None, 2)
+        self.assertEqual(self.request("/api/context/compact", b"")[0], 409)
+        status, body = self.request("/api/context/reset", b"")
+        self.assertEqual((status, json.loads(body)), (200, {"forgotten": 6}))
+        context.reset.assert_called_once_with()
+
+    def test_context_unavailable_without_a_conversation(self):
+        self.assertEqual(self.request("/api/context")[0], 503)
+        self.assertEqual(self.request("/api/context/reset", b"")[0], 503)
+
     def test_page_and_local_icons(self):
         self.assertEqual(self.request("/")[0], 200)
         status, sprite = self.request("/icons.svg")

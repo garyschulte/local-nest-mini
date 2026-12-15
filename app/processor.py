@@ -28,7 +28,7 @@ You are a voice assistant named Jetson. Respond quickly, briefly, and write only
 - If the intended meaning is clear, respond to it naturally. If materially different interpretations remain plausible, ask a brief clarifying question instead of inventing details.
 
 # Speaker commands
-- Timers, reminders, alarms, volume, music from Pandora, and the time and date are handled by the speaker's built-in commands before a question reaches you. You do not see those commands or their results.
+- Timers, reminders, alarms, volume, music from Pandora, the weather, and the time and date are handled by the speaker's built-in commands before a question reaches you. You do not see those commands or their results.
 - You cannot set, change, or stop anything yourself. Never claim to have set a timer, changed the volume, or done any other action.
 - For what commands were run, suggest asking "what were my last commands".
 - If asked to do one of those things, say the command wasn't recognised and suggest saying it plainly again, for example "set a timer for ten minutes", "volume fifty percent" or "play jazz radio".
@@ -210,6 +210,19 @@ def _forget_skill(match, text):
     return "Okay, I have forgotten our conversation."
 
 
+def compact_conversation():
+    """What "compact the conversation" does: fold everything but the newest
+    HISTORY_KEEP messages into the summary (everything, if that's all there is).
+    Returns (messages folded, messages kept); folded is 0 if there was nothing to
+    do and None if the conversation changed meanwhile. Raises if summarising failed."""
+    with _conversation_lock:
+        held = len(_history)
+    if not held:
+        return 0, 0
+    keep = HISTORY_KEEP if held > HISTORY_KEEP else 0
+    return compact_now(keep), keep
+
+
 @skills.skill("compact",
               r"compact( it)?( now)?"
               r"|compact( this| our| the| your)?( conversation| chat| memory| context| history)( now)?",
@@ -221,9 +234,8 @@ def _compact_skill(match, text):
         held = len(_history)
     if not held:
         return "There's nothing to compact yet."
-    keep = HISTORY_KEEP if held > HISTORY_KEEP else 0
     try:
-        count = compact_now(keep)
+        count, keep = compact_conversation()
     except Exception as exc:
         skills.log_failure("compact", exc)
         return "I couldn't compact the conversation just now. Nothing was lost."
@@ -387,6 +399,26 @@ def history_state() -> dict:
     size = context_size()
     state.update(tokens=size["tokens"], tokens_measured=size["tokens_measured"],
                  chars=size["chars"], context_window=size["window"])
+    return state
+
+
+def context_snapshot() -> dict:
+    """history_state plus the messages the next question would be sent after:
+    the instructions, the summary and the conversation, in request order."""
+    with _conversation_lock:
+        messages = list(_history)
+        summary = _summary
+        seen = _history_seen
+    instructions = SYSTEM_PROMPT + (TOOL_INSTRUCTIONS if web_tools.available() else "")
+    sent = [{"role": "system", "kind": "instructions", "content": instructions}]
+    if summary:
+        sent.append({"role": "system", "kind": "summary",
+                     "content": f"Summary of earlier conversation:\n{summary}"})
+    sent.extend({"role": message.get("role"), "kind": "message", "content": message.get("content")}
+                for message in messages)
+    state = history_state()
+    state.update(exchanges=len(messages) // 2, last_turn=seen or None,
+                 idle_now=bool(messages) and _idle(time.time()), sent=sent)
     return state
 
 

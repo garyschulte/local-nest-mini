@@ -104,6 +104,15 @@ add("music", "music",
     listed=bool(os.environ.get("PANDORA_USER", "").strip() or os.environ.get("DLNA_URL", "").strip()))
 
 
+add("weather", "the weather",
+    "Ask what's the weather, or what's the weather tomorrow, on Saturday, or this weekend. "
+    "Ask will it rain tomorrow, is it raining, or how cold is it outside. "
+    "Add in and a place for somewhere else, like what's the weather in Paris.",
+    aliases=("forecast", "weather forecast", "rain", "temperature"),
+    listed=bool(os.environ.get("WEATHER_LOCATION", "").strip()
+                or os.environ.get("WEATHER_LATITUDE", "").strip()))
+
+
 def _questions():
     voice = skill_voice()
     return ("Anything that is not a built-in command goes to the assistant, which runs on this "
