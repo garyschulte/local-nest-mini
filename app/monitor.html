@@ -35,13 +35,17 @@ header{position:sticky;top:0;z-index:2;display:grid;grid-template-columns:1fr au
 .icon svg{width:18px;height:18px}
 main{max-width:1180px;margin:0 auto;padding:28px 28px 64px}
 h2{font-size:15px;font-weight:600;color:var(--muted);margin:0 0 14px}
-section+section{margin-top:36px}
+.tabs{display:flex;gap:2px;margin:0 0 24px;border-bottom:1px solid var(--card-line);overflow-x:auto;scrollbar-width:none}
+.tab{flex:none;padding:10px 14px;margin-bottom:-1px;border:0;border-bottom:2px solid transparent;background:none;color:var(--muted);font:inherit;font-size:14px;font-weight:500;cursor:pointer;white-space:nowrap}
+.tab:hover{color:var(--text)}.tab[aria-selected="true"]{color:var(--text);border-bottom-color:var(--a1)}
+.tab:focus-visible{outline-offset:-3px;border-radius:8px 8px 0 0}
+.panel[hidden]{display:none}
 .card{background:var(--card);border:1px solid var(--card-line);border-radius:18px;backdrop-filter:blur(8px)}
 .empty{color:var(--muted);padding:22px}
 .task{padding:18px 22px;margin-bottom:12px}
 .task-top{display:flex;justify-content:space-between;align-items:center;color:var(--muted);font-size:13.5px;margin-bottom:14px}
 .flow{display:flex;flex-direction:column}
-.section-heading{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px}.section-heading h2{margin:0}
+.section-heading{display:flex;align-items:center;justify-content:flex-end;margin-bottom:14px}.section-heading h2{margin:0}
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:34px;padding:6px 11px;border:1px solid var(--card-line);border-radius:9px;background:var(--card);color:var(--text);font:inherit;font-size:13px;cursor:pointer}
 .btn:hover{background:color-mix(in srgb,var(--a1) 12%,var(--bg));border-color:var(--a1)}.btn:disabled{cursor:default;opacity:.45}
 .btn svg,.task-top svg{width:15px;height:15px;flex:none}.primary{color:var(--a2);border-color:color-mix(in srgb,var(--a2) 35%,transparent)}
@@ -76,15 +80,13 @@ summary:hover{background:var(--card)}
 .when{color:var(--muted);font-size:13px;font-variant-numeric:tabular-nums}
 details[open]>summary>.what{white-space:normal}
 .history{overflow:clip}
-.history>summary{align-items:center;font-weight:600}
 .history summary:focus-visible{outline-offset:-3px}
-.history-list{border-top:1px solid var(--card-line)}
 .history-item .flow{padding:4px 20px 16px}
 .history-item .label q{white-space:pre-wrap}
 .history-item .err{margin:0 20px 16px}
-.history-actions{padding:12px 20px}
+.history-actions{padding:12px 20px;border-top:1px solid var(--card-line)}
 .history-actions[hidden]{display:none}
-.context-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;border-bottom:1px solid var(--card-line)}
+.context-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;border-top:0;border-bottom:1px solid var(--card-line)}
 .context-actions .hint{margin:0}
 .context-stats{padding:12px 20px;color:var(--muted);font-size:13px;border-bottom:1px solid var(--card-line)}
 .context-stats b{color:inherit;font-weight:600}
@@ -93,7 +95,7 @@ pre{margin:0;padding:4px 20px 16px;color:var(--muted);font:12.5px/1.55 ui-monosp
 @keyframes spin{to{transform:rotate(360deg)}}
 @keyframes breathe{50%{box-shadow:0 0 0 7px rgba(95,212,160,0)}}
 @media (max-width:860px){
-  header{padding:12px 16px}main{padding:20px 16px 48px}
+  header{padding:12px 16px}main{padding:16px 16px 48px}.tabs{margin-bottom:18px}.tab{padding:10px 11px;font-size:13.5px}
   .task{padding:16px}.task-info{gap:8px}.when{font-size:12px}summary{padding:12px;gap:9px}.brand{font-size:14px}.status{font-size:12px}
 }
 </style>
@@ -116,18 +118,22 @@ pre{margin:0;padding:4px 20px 16px;color:var(--muted);font:12.5px/1.55 ui-monosp
   </div>
 </header>
 <main>
-  <section><div class="section-heading"><h2>Pipelines</h2><div class="actions"><button class="btn" id="assistant-toggle" disabled>Stop assistant</button><button class="btn primary" id="test"></button></div></div><p id="assistant-hint" class="hint" role="status" hidden>Assistant stopped. New Nest requests receive an empty reply immediately. Interception stays active.</p><div id="test-notice" class="notice" role="status"></div><div id="tasks"></div></section>
-  <section><details id="history" class="card history">
-    <summary id="history-toggle">Pipeline history</summary>
-    <div id="history-list" class="history-list"></div>
+  <nav class="tabs" role="tablist" aria-label="Dashboard sections">
+    <button class="tab" role="tab" id="tab-pipelines" aria-controls="panel-pipelines" data-tab="pipelines">Pipelines</button>
+    <button class="tab" role="tab" id="tab-history" aria-controls="panel-history" data-tab="history">Pipeline history</button>
+    <button class="tab" role="tab" id="tab-context" aria-controls="panel-context" data-tab="context">Conversation context</button>
+    <button class="tab" role="tab" id="tab-requests" aria-controls="panel-requests" data-tab="requests">Recent requests</button>
+  </nav>
+  <section class="panel" role="tabpanel" id="panel-pipelines" aria-labelledby="tab-pipelines"><div class="section-heading"><div class="actions"><button class="btn" id="assistant-toggle" disabled>Stop assistant</button><button class="btn primary" id="test"></button></div></div><p id="assistant-hint" class="hint" role="status" hidden>Assistant stopped. New Nest requests receive an empty reply immediately. Interception stays active.</p><div id="test-notice" class="notice" role="status"></div><div id="tasks"></div></section>
+  <section class="panel" role="tabpanel" id="panel-history" aria-labelledby="tab-history" hidden><div class="card history">
+    <div id="history-list"></div>
     <div id="history-actions" class="history-actions" hidden><button id="history-more" class="btn">Load older requests</button></div>
-  </details></section>
-  <section><details id="context" class="card history">
-    <summary id="context-toggle">Conversation context</summary>
-    <div class="history-list"><div class="history-actions context-actions"><button class="btn" id="context-compact">Compact</button><button class="btn" id="context-reset">Reset</button><span id="context-notice" class="hint" role="status"></span></div>
-    <div id="context-body"></div></div>
-  </details></section>
-  <section><h2>Recent requests</h2><div id="requests" class="card"></div></section>
+  </div></section>
+  <section class="panel" role="tabpanel" id="panel-context" aria-labelledby="tab-context" hidden><div class="card history">
+    <div class="history-actions context-actions"><button class="btn" id="context-compact">Compact</button><button class="btn" id="context-reset">Reset</button><span id="context-notice" class="hint" role="status"></span></div>
+    <div id="context-body"></div>
+  </div></section>
+  <section class="panel" role="tabpanel" id="panel-requests" aria-labelledby="tab-requests" hidden><div id="requests" class="card"></div></section>
 </main>
 <script>
 const $=id=>document.getElementById(id);
@@ -231,7 +237,7 @@ function taskFlow(task,archived=false){
 
 function renderTasks(tasks=state.tasks){
   state.tasks=tasks;
-  if($("history").open&&historyState.visibleKey!==JSON.stringify(visibleTasks().map(task=>task.id)))
+  if(state.tab==="history"&&historyState.visibleKey!==JSON.stringify(visibleTasks().map(task=>task.id)))
     renderHistory();
   if(!tasks.length){$("tasks").innerHTML='<div class="card empty">No pipelines yet. Say “Hey Google, …” or click Test.</div>';return}
   const shown=visibleTasks();
@@ -324,7 +330,7 @@ function renderContext(c){
     d.open?contextState.open.add(d.dataset.contextKey):contextState.open.delete(d.dataset.contextKey)}));
 }
 async function loadContext(){
-  if(contextState.loading||!$("context").open)return;
+  if(contextState.loading||state.tab!=="context")return;
   contextState.loading=true;
   try{
     const response=await fetch("api/context");
@@ -464,10 +470,7 @@ function setPause(p){state.paused=p;$("pause").innerHTML=icon(p?"play":"pause");
 $("pause").onclick=()=>setPause(!state.paused);
 $("refresh").onclick=refresh;
 $("refresh").innerHTML=icon("refresh-cw");
-$("history-toggle").insertAdjacentHTML("afterbegin",icon("chevron-right","chevron"));
-$("history").addEventListener("toggle",()=>{if($("history").open)loadHistory()});
 $("history-more").onclick=()=>loadHistory(historyState.next);
-$("context-toggle").insertAdjacentHTML("afterbegin",icon("chevron-right","chevron"));
 async function contextAction(name,busy){
   const notice=$("context-notice"),buttons=[$("context-compact"),$("context-reset")];
   buttons.forEach(b=>b.disabled=true);notice.textContent=busy;
@@ -486,7 +489,34 @@ $("context-reset").onclick=()=>{
   if(confirm("Forget the whole conversation, including the summary? This can't be undone."))
     contextAction("reset","Forgetting…");
 };
-$("context").addEventListener("toggle",()=>{if($("context").open){contextState.last="";loadContext()}});
+const TABS=["pipelines","history","context","requests"];
+function showTab(name,focus=false){
+  if(!TABS.includes(name))name="pipelines";
+  const changed=state.tab!==name;
+  state.tab=name;
+  for(const tab of TABS){
+    const on=tab===name,button=$(`tab-${tab}`);
+    button.setAttribute("aria-selected",String(on));
+    button.tabIndex=on?0:-1;
+    $(`panel-${tab}`).hidden=!on;
+  }
+  if(focus)$(`tab-${name}`).focus();
+  const hash=name==="pipelines"?"":`#${name}`;
+  if(location.hash!==hash)history.replaceState(null,"",location.pathname+location.search+hash);
+  if(!changed)return;
+  if(name==="history")loadHistory();
+  if(name==="context"){contextState.last="";loadContext()}
+}
+document.querySelectorAll(".tab").forEach(button=>button.addEventListener("click",()=>showTab(button.dataset.tab)));
+document.querySelector(".tabs").addEventListener("keydown",event=>{
+  const index=TABS.indexOf(state.tab);
+  const next={ArrowRight:index+1,ArrowLeft:index-1,Home:0,End:TABS.length-1}[event.key];
+  if(next===undefined)return;
+  event.preventDefault();
+  showTab(TABS[(next+TABS.length)%TABS.length],true);
+});
+window.addEventListener("hashchange",()=>showTab(location.hash.slice(1)));
+showTab(location.hash.slice(1));
 $("test").innerHTML=icon("flask-conical")+"Test";
 $("test").onclick=async()=>{
   $("test").disabled=true;$("test-notice").textContent="";
