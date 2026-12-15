@@ -10,7 +10,7 @@ with tempfile.TemporaryDirectory() as import_dir:
 
 # Monday the 14th through Sunday the 20th.
 FORECAST = {
-    "current": {"temperature_2m": 41.4, "apparent_temperature": 34.0, "weather_code": 2,
+    "current": {"time": "2026-12-14T10:15", "temperature_2m": 41.4, "apparent_temperature": 34.0, "weather_code": 2,
                 "precipitation": 0.0, "wind_speed_10m": 8.0},
     "daily": {
         "time": [f"2026-12-{day}" for day in range(14, 21)],
@@ -21,6 +21,20 @@ FORECAST = {
         "snowfall_sum": [0, 0, 0, 0, 3.0, 0, 0],
     },
 }
+def hourly(wet_hours, snow=False, chance=None):
+    """A week of hours from Monday midnight; wet_hours are indexes into it."""
+    times = [f"2026-12-{14 + hour // 24}T{hour % 24:02d}:00" for hour in range(168)]
+    wet = set(wet_hours)
+    return {"time": times,
+            "weather_code": [(73 if snow else 63) if hour in wet else 3 for hour in range(168)],
+            "precipitation": [1.2 if hour in wet else 0.0 for hour in range(168)],
+            "snowfall": [0.5 if snow and hour in wet else 0.0 for hour in range(168)],
+            "temperature_2m": [40 + hour % 24 / 2 for hour in range(168)],
+            "precipitation_probability": [chance or (80 if hour in wet else 5) for hour in range(168)]}
+
+
+FORECAST["hourly"] = hourly([])
+
 PLACES = {
     "springfield illinois": None,
     "springfield": [
@@ -141,6 +155,70 @@ class WeatherTests(unittest.TestCase):
             self.assertTrue(self.say("weather").startswith("It's forty one"))  # no place named
             self.assertEqual(self.api.units, "celsius")
 
+    def forecast_with(self, wet_hours, snow=False):
+        data = dict(FORECAST, hourly=hourly(wet_hours, snow))
+        patcher = patch.dict(FORECAST, data)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_when_the_rain_stops(self):
+        # Now is 10:15 on Monday: raining until 3 p.m., dry, then rain again at 7 p.m.
+        self.forecast_with([*range(8, 15), 19, 20])
+        expected = ("The rain should let up around three o'clock in the afternoon. "
+                    "It should start again around seven o'clock in the evening.")
+        for text in ("when will it stop raining", "when will the rain let up", "when is the rain going to stop",
+                     "how long will it keep raining", "how long is it going to rain"):
+            with self.subTest(text=text):
+                self.assertEqual(self.say(text), expected)
+        self.assertEqual(self.say("when will the rain let up in paris"), "In Paris, France: " + expected)
+
+    def test_rain_that_stops_soon_or_not_at_all(self):
+        self.forecast_with([10])
+        self.assertEqual(self.say("when will it stop raining"), "The rain should let up within the hour.")
+        self.forecast_with(range(0, 168))
+        self.assertEqual(self.say("when will it stop raining"),
+                         "It looks like it'll keep raining for at least the next two days.")
+        self.forecast_with([10, 12, 13])  # a single dry hour is not letting up
+        self.assertEqual(self.say("when will the rain stop"),
+                         "The rain should let up around two o'clock in the afternoon.")
+
+    def test_when_the_rain_starts(self):
+        self.forecast_with([])
+        self.assertEqual(self.say("when will it stop raining"),
+                         "It isn't raining right now, and none is expected in the next twelve hours.")
+        self.assertEqual(self.say("when will it start raining"), "No rain is expected in the next week.")
+        self.forecast_with([16, 17])
+        self.assertEqual(self.say("when will it stop raining"),
+                         "It isn't raining right now, but it should start around four o'clock in the afternoon.")
+        self.forecast_with([33])
+        self.assertEqual(self.say("when is the rain coming"),
+                         "The rain should start tomorrow around nine o'clock in the morning.")
+        self.forecast_with([11])
+        self.assertEqual(self.say("when will it rain"), "The rain should start within the hour.")
+        self.forecast_with([110], snow=True)
+        self.assertEqual(self.say("when will it start snowing"),
+                         "The snow should start on Friday around two o'clock in the afternoon.")
+        self.forecast_with([10, 11])
+        self.assertTrue(self.say("when will it start raining").startswith("It's raining now. The rain should"))
+
+    def test_hourly_forecast(self):
+        # Now is 10:15 on Monday; rain at 1 p.m.
+        self.forecast_with([13])
+        reply = self.say("what's the hourly forecast")
+        self.assertTrue(reply.startswith("At eleven in the morning, forty six and cloudy. "
+                                         "At two in the afternoon, forty seven and cloudy."), reply)
+        self.assertEqual(len(reply.split(". ")), 5)  # 11, 2, 5, 8, 11: every three hours to midnight
+        self.assertEqual(self.say("what's the weather hour by hour this afternoon"),
+                         "At noon, forty six and cloudy. At two in the afternoon, forty seven and cloudy. "
+                         "At four in the afternoon, forty eight and cloudy.")
+        tomorrow = self.say("hourly forecast for tomorrow")
+        self.assertTrue(tomorrow.startswith("Tomorrow: At six in the morning, forty three and cloudy."), tomorrow)
+        self.assertIn("At three in the afternoon", self.say("hour by hour forecast for friday"))
+        self.forecast_with([11])
+        self.assertIn("At eleven in the morning, forty six with rain, an eighty percent chance of rain.",
+                      self.say("what's the weather hour by hour"))
+        self.assertTrue(self.say("hourly forecast in paris").startswith("In Paris, France: At eleven"))
+
     def test_place_names_and_degrees(self):
         france = weather.Place(48.85, 2.35, "Paris", "Île-de-France", "France", "FR")
         springfield = weather.Place(39.8, -89.6, "Springfield", "Illinois", "United States", "us")
@@ -175,7 +253,8 @@ class WeatherTests(unittest.TestCase):
         for text in ("what's the weather", "what's the weather tomorrow",
                      "what's the weather on saturday", "what's the weather this weekend",
                      "will it rain tomorrow", "is it raining", "how cold is it outside",
-                     "what's the weather in paris"):
+                     "what's the weather in paris", "when will it stop raining",
+                     "what's the hourly forecast", "when will it start raining"):
             with self.subTest(text=text):
                 self.assertTrue(skills.handle(text)[0].startswith("weather"))
 

@@ -107,8 +107,10 @@ add("music", "music",
 add("weather", "the weather",
     "Ask what's the weather, or what's the weather tomorrow, on Saturday, or this weekend. "
     "Ask will it rain tomorrow, is it raining, or how cold is it outside. "
+    "Ask when will it stop raining, or when will it start raining. "
+    "Ask what's the hourly forecast, for today, tomorrow, or this afternoon. "
     "Add in and a place for somewhere else, like what's the weather in Paris.",
-    aliases=("forecast", "weather forecast", "rain", "temperature"),
+    aliases=("forecast", "weather forecast", "rain", "temperature", "hourly forecast"),
     listed=bool(os.environ.get("WEATHER_LOCATION", "").strip()
                 or os.environ.get("WEATHER_LATITUDE", "").strip()))
 

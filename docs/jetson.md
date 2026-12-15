@@ -888,6 +888,9 @@ WEATHER_LOCATION=Springfield, Illinois   # a town; "town, state" or "town, count
 | "what's the weather tomorrow" / "tomorrow's forecast" / "on Saturday" / "this weekend" / "this week" / "tonight" | that day or those days |
 | "will it rain tomorrow" / "is it going to snow this weekend" / "do I need an umbrella" | yes, maybe or probably not, with the chance |
 | "is it raining" / "is it snowing" | what's falling now |
+| "when will it stop raining" / "when will the rain let up" / "how long will it keep raining" | when it should stop, and start again if that's soon ("The rain should let up around three o'clock in the afternoon. It should start again around seven o'clock in the evening.") |
+| "when will it start raining" / "when is the rain coming" / "when will it snow" | when it should start, within the next week |
+| "what's the hourly forecast" / "…hour by hour" / "…for tomorrow" / "…this afternoon" / "…tonight" | temperature and sky every two or three hours ("At noon, forty six and cloudy. At three in the afternoon, …"), with the chance of rain when it's thirty percent or more |
 | "how cold is it outside" / "what's the temperature" / "what's the high tomorrow" / "how warm will it be on Friday" | temperatures |
 | any of these with "in Paris" / "for Chicago" | the same for that place |
 
@@ -906,6 +909,13 @@ of rain."
   speaker says so and the log has `weather_failed`.
 - **Forecasts** cover today and the next six days. "Next Saturday" is the
   first Saturday after today.
+- **Start and stop times** come from the hourly forecast, so they are to the
+  hour and say "around". An hour counts as wet when the model expects 0.1 mm
+  or more, or rain in its conditions. Rain lets up once two hours in a row are
+  dry; the search for that looks 48 hours ahead.
+- **The hourly forecast** for today runs from the next hour to midnight (or
+  through the night, late in the evening). For another day it runs from six in
+  the morning. At most eight times are read.
 
 ### Voice commands (skills)
 

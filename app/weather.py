@@ -17,7 +17,7 @@ elsewhere, unless WEATHER_UNITS says fahrenheit or celsius. Answers are spelled
 out in words, which the speech models read reliably.
 """
 
-from datetime import date
+from datetime import date, datetime, timedelta
 import json
 import os
 import re
@@ -172,6 +172,7 @@ def forecast(place, use_fahrenheit, now=None):
         "current": "temperature_2m,apparent_temperature,weather_code,precipitation,wind_speed_10m",
         "daily": "weather_code,temperature_2m_max,temperature_2m_min,"
                  "precipitation_probability_max,snowfall_sum",
+        "hourly": "weather_code,precipitation,snowfall,temperature_2m,precipitation_probability",
         "timezone": "auto", "forecast_days": 7,
         "temperature_unit": "fahrenheit" if use_fahrenheit else "celsius",
         "wind_speed_unit": "mph" if use_fahrenheit else "kmh",
@@ -454,3 +455,242 @@ def _temperature(match, text):
             parts.append(f"The high {label} is {say_degrees(day['high'])}, "
                          f"and the low {say_degrees(day['low'])}.")
     return _intro(place, here) + " ".join(parts)
+
+
+# --- When rain starts and stops, from the hourly forecast --------------------
+
+STOP_HORIZON_HOURS = 48
+DRY_HOURS = 2  # a dry spell this long counts as the rain letting up
+
+
+def _hours(data, kind):
+    """[(local time, wet)] from the current hour on. Hourly times are local to
+    the place (timezone=auto), like current.time."""
+    hourly = data.get("hourly") or {}
+    times = hourly.get("time") or []
+    if not times:
+        raise WeatherError("no hourly forecast")
+    now = datetime.fromisoformat(data["current"]["time"]).replace(minute=0, second=0)
+
+    def column(name):
+        values = hourly.get(name) or []
+        return [values[i] if i < len(values) and values[i] is not None else 0 for i in range(len(times))]
+
+    codes, rain, snow = column("weather_code"), column("precipitation"), column("snowfall")
+    hours = []
+    for index, stamp in enumerate(times):
+        moment = datetime.fromisoformat(stamp)
+        if moment < now:
+            continue
+        if kind == "snow":
+            wet = codes[index] in _SNOW_CODES or snow[index] > 0
+        else:
+            wet = codes[index] in _RAIN_CODES | _SNOW_CODES or rain[index] >= 0.1
+        hours.append((moment, wet))
+    if hours and kind == "snow":
+        hours[0] = (hours[0][0], hours[0][1] or data["current"].get("weather_code") in _SNOW_CODES)
+    elif hours:
+        current = data["current"]
+        hours[0] = (hours[0][0], hours[0][1] or current.get("weather_code") in _RAIN_CODES | _SNOW_CODES
+                    or (current.get("precipitation") or 0) > 0)
+    return hours
+
+
+def _at(moment, now):
+    """"around four o'clock in the afternoon", "tomorrow around ...", "on Saturday around ..."."""
+    from .clock import say_time  # late: clock registers its own skills
+    days = (moment.date() - now.date()).days
+    day = "" if days == 0 else "tomorrow " if days == 1 else f"on {moment:%A} "
+    return f"{day}around {say_time(moment)}"
+
+
+def _first(hours, wet, start=0, run=1):
+    """Index of the first hour from start beginning `run` hours with that wetness."""
+    for index in range(start, len(hours)):
+        window = hours[index:index + run]
+        if all(hour_wet == wet for _moment, hour_wet in window):
+            return index
+    return None
+
+
+def describe_until(data, kind):
+    """When the rain (or snow) now falling should stop."""
+    hours = _hours(data, kind)
+    falling, noun = ("snowing", "snow") if kind == "snow" else ("raining", "rain")
+    now = hours[0][0]
+    if not hours[0][1]:
+        again = _first(hours[:13], True)
+        if again is None:
+            return f"It isn't {falling} right now, and none is expected in the next twelve hours."
+        return f"It isn't {falling} right now, but it should start {_at(hours[again][0], now)}."
+    dry = _first(hours[:STOP_HORIZON_HOURS + 1], False, 1, DRY_HOURS)
+    if dry is None:
+        return f"It looks like it'll keep {falling} for at least the next two days."
+    reply = ("The {noun} should let up within the hour." if dry == 1
+             else "The {noun} should let up {at}.").format(noun=noun, at=_at(hours[dry][0], now))
+    again = _first(hours[:dry + 13], True, dry)
+    if again is not None:
+        reply += f" It should start again {_at(hours[again][0], now)}."
+    return reply
+
+
+def describe_start(data, kind):
+    """When rain (or snow) should next start."""
+    hours = _hours(data, kind)
+    falling, noun = ("snowing", "snow") if kind == "snow" else ("raining", "rain")
+    if hours[0][1]:
+        return f"It's {falling} now. " + describe_until(data, kind)
+    start = _first(hours, True)
+    if start is None:
+        return f"No {noun} is expected in the next week."
+    if start == 1:
+        return f"The {noun} should start within the hour."
+    return f"The {noun} should start {_at(hours[start][0], hours[0][0])}."
+
+
+_WHEN_WILL = r"(?:when(?:'s| is| will| does| should)|is) (?:it|the (?P<noun>rain|snow|storm|storms|showers))" \
+             r"(?: (?:going to|gonna|supposed to|expected to|likely to))? "
+_UNTIL = (r"(?:" + _WHEN_WILL +
+          r"(?:stop|end|let up|clear up|clear|ease up|ease off|be over|finish|quit|go away|break"
+          r"|stopping|ending|letting up|clearing up|going away)"
+          r"(?: (?P<verb>raining|snowing|pouring))?"
+          r"|how long (?:will|is|does) (?:it|the (?P<noun2>rain|snow))(?: (?:going to|gonna))?"
+          r"(?: (?:keep|continue|go on|last|stay))?(?: (?P<verb2>raining|snowing|rain|snow|for))?)") + _SUFFIX
+_START = (r"(?:" + _WHEN_WILL +
+          r"(?:start(?: (?P<verb>raining|snowing))?|begin|rain|snow|come|arrive|get here|be here|hit"
+          r"|coming|arriving|starting|getting here|due)"
+          r"|when(?:'s| is) the next (?P<noun2>rain|snow))") + _SUFFIX
+
+
+def _kind(match):
+    said = " ".join(value for key, value in match.groupdict().items()
+                    if key.startswith(("noun", "verb")) and value)
+    if not said:
+        said = match.group(0)
+    return "snow" if "snow" in said else "rain"
+
+
+@skills.skill("weather_until", _UNTIL, log=False)
+def _until(match, text):
+    found = _lookup(match)
+    if isinstance(found, str):
+        return found
+    place, data, here = found
+    try:
+        return _intro(place, here) + describe_until(data, _kind(match))
+    except WeatherError:
+        return UNREACHABLE
+
+
+@skills.skill("weather_start", _START, log=False)
+def _start(match, text):
+    found = _lookup(match)
+    if isinstance(found, str):
+        return found
+    place, data, here = found
+    try:
+        return _intro(place, here) + describe_start(data, _kind(match))
+    except WeatherError:
+        return UNREACHABLE
+
+
+# --- Hour by hour ------------------------------------------------------------
+
+MAX_SLOTS = 8
+
+
+def _hour_phrase(moment):
+    hour = moment.hour
+    if hour == 0:
+        return "midnight"
+    if hour == 12:
+        return "noon"
+    part = ("in the morning" if hour < 12 else "in the afternoon" if hour < 18
+            else "in the evening" if hour < 22 else "at night")
+    return f"{_words(hour % 12)} {part}"
+
+
+def _window(when, now):
+    """(label, first hour, end) for the part of a day asked about."""
+    text = (when or "").strip()
+    today = now.replace(hour=0)
+    if "tomorrow" in text:
+        day, label = today + timedelta(days=1), "Tomorrow"
+    else:
+        day, label = None, None
+        for weekday, name in enumerate(_DAYS):
+            if name in text:
+                ahead = (weekday - now.weekday()) % 7 or (7 if "next" in text else 0)
+                day, label = today + timedelta(days=ahead), f"On {name.capitalize()}"
+    if day is not None and day.date() != now.date():
+        for part, (start, end) in (("morning", (6, 12)), ("afternoon", (12, 18)),
+                                   ("evening", (18, 24)), ("night", (18, 24))):
+            if part in text:
+                return f"{label} {'night' if part == 'night' else 'in the ' + part}", \
+                    day + timedelta(hours=start), day + timedelta(hours=end)
+        return label, day + timedelta(hours=6), day + timedelta(hours=24)
+    first = now + timedelta(hours=1)
+    for part, (start, end) in (("morning", (6, 12)), ("afternoon", (12, 18)),
+                               ("evening", (18, 24)), ("tonight", (18, 30))):
+        if part in text:
+            begin = max(first, today + timedelta(hours=start))
+            finish = today + timedelta(hours=end)
+            if begin < finish:
+                return None, begin, finish
+    end = today + timedelta(hours=24)
+    if end - first < timedelta(hours=4):  # late in the evening: through the night
+        end = first + timedelta(hours=9)
+    return None, first, end
+
+
+def describe_hourly(data, when):
+    hourly = data.get("hourly") or {}
+    times = hourly.get("time") or []
+    if not times:
+        raise WeatherError("no hourly forecast")
+    now = datetime.fromisoformat(data["current"]["time"]).replace(minute=0, second=0)
+    label, start, end = _window(when, now)
+    span = (end - start).total_seconds() / 3600
+    step = 1 if span <= 4 else 2 if span <= 10 else 3
+    index = {stamp: i for i, stamp in enumerate(times)}
+
+    def value(name, i):
+        values = hourly.get(name) or []
+        return values[i] if i < len(values) else None
+
+    parts = []
+    moment = start
+    while moment < end and len(parts) < MAX_SLOTS:
+        i = index.get(f"{moment:%Y-%m-%dT%H:%M}")
+        if i is not None and value("temperature_2m", i) is not None:
+            words, noun = _condition(value("weather_code", i))
+            text = (f"{_hour_phrase(moment)}, {say_degrees(value('temperature_2m', i))} "
+                    f"{'with' if noun else 'and'} {words}")
+            chance = value("precipitation_probability", i)
+            if chance is not None and chance >= 30:
+                text += f", {_a_percent(chance)} chance of rain"
+            parts.append(text)
+        moment += timedelta(hours=step)
+    if not parts:
+        return "I don't have an hourly forecast for then."
+    sentences = [f"At {part}." for part in parts]
+    return (f"{label}: " if label else "") + " ".join(sentences)
+
+
+_HOURLY = (r"(?:(?:(?:what's|what is|give me|tell me|read me|get me|what does) )?(?:the |an )?"
+           r"(?:hourly|hour by hour)(?: weather)?(?: forecast| weather)?(?: look like| like)?"
+           r"|(?:what's|what is|how's|how is) the (?:weather|forecast)(?: going to be| looking| like)*"
+           r" (?:hour by hour|by the hour|by hour|each hour|every hour)"
+           r"|(?:the )?(?:weather|forecast) (?:hour by hour|by the hour))") + _SUFFIX
+
+
+@skills.skill("weather_hourly", _HOURLY, log=False)
+def _hourly(match, text):
+    found = _lookup(match)
+    if isinstance(found, str):
+        return found
+    place, data, here = found
+    try:
+        return _intro(place, here) + describe_hourly(data, _when_text(match))
+    except WeatherError:
+        return UNREACHABLE
