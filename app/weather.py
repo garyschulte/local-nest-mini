@@ -25,6 +25,7 @@ import time
 import urllib.parse
 import urllib.request
 
+from . import config
 from .config import env_float, env_str
 from . import skills, speech
 from .clock import say_time
@@ -32,12 +33,21 @@ from .log import failure
 
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search"
-LOCATION = env_str("WEATHER_LOCATION")
-LATITUDE = env_str("WEATHER_LATITUDE")
-LONGITUDE = env_str("WEATHER_LONGITUDE")
-UNITS = env_str("WEATHER_UNITS").lower()
-TIMEOUT = env_float("WEATHER_TIMEOUT", 6.0)
-CACHE_SECONDS = env_float("WEATHER_CACHE_MINUTES", 10.0) * 60
+
+
+@config.on_change
+def _settings():
+    """The WEATHER_* settings; rerun when the live settings file changes."""
+    global LOCATION, LATITUDE, LONGITUDE, UNITS, TIMEOUT, CACHE_SECONDS
+    LOCATION = env_str("WEATHER_LOCATION")
+    LATITUDE = env_str("WEATHER_LATITUDE")
+    LONGITUDE = env_str("WEATHER_LONGITUDE")
+    UNITS = env_str("WEATHER_UNITS").lower()
+    TIMEOUT = env_float("WEATHER_TIMEOUT", 6.0)
+    CACHE_SECONDS = env_float("WEATHER_CACHE_MINUTES", 10.0) * 60
+
+
+_settings()
 
 NOT_SET_UP = ("I don't know where you are. Set WEATHER_LOCATION in the settings to your town, "
               "or ask about a place, like what's the weather in Paris.")

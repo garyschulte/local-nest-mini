@@ -1,6 +1,7 @@
 # Local config, secrets, runtime output
 config.env
 .env
+config/settings.env
 proxy-config/
 data/
 *.jsonl

@@ -35,18 +35,27 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from .config import env_float, env_str
-from . import player, skills
+from . import config, player, skills
 from .log import event, failure
 from .speech import count, digits, join_list, say_duration
 from .tasks import TASKS, TaskCancelled
 
-TIMER_ALARM_SECONDS = env_float("TIMER_ALARM_SECONDS", 120.0)
-REMINDER_ALARM_SECONDS = env_float("REMINDER_ALARM_SECONDS", 30.0)
-TIMER_GRACE_SECONDS = env_float("TIMER_GRACE_SECONDS", 300.0)
-# "origin" rings the speaker that set the timer, or every CAST_HOSTS speaker
-# when that is unknown; "all" always rings every one; "default" only the first;
-# or a comma separated list of addresses or Cast names.
-TIMER_SPEAKERS = env_str("TIMER_SPEAKERS", "origin")
+
+
+@config.on_change
+def _settings():
+    """The TIMER_* settings; rerun when the live settings file changes."""
+    global TIMER_ALARM_SECONDS, REMINDER_ALARM_SECONDS, TIMER_GRACE_SECONDS, TIMER_SPEAKERS
+    TIMER_ALARM_SECONDS = env_float("TIMER_ALARM_SECONDS", 120.0)
+    REMINDER_ALARM_SECONDS = env_float("REMINDER_ALARM_SECONDS", 30.0)
+    TIMER_GRACE_SECONDS = env_float("TIMER_GRACE_SECONDS", 300.0)
+    # "origin" rings the speaker that set the timer, or every CAST_HOSTS speaker
+    # when that is unknown; "all" always rings every one; "default" only the
+    # first; or a comma separated list of addresses or Cast names.
+    TIMER_SPEAKERS = env_str("TIMER_SPEAKERS", "origin")
+
+
+_settings()
 MAX_SECONDS = 24 * 3600
 PENDING_SECONDS = 60  # how long "For how long?" waits for an answer
 # The wake word silences a ringing alarm before the user finishes saying

@@ -12,6 +12,7 @@ bin
 data
 proxy-config
 config.env
+config/settings.env
 *.mitm
 *.jsonl
 *.log

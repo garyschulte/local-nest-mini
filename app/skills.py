@@ -41,6 +41,7 @@ import re
 import time
 import unicodedata
 
+from . import config
 from .config import env_float, env_int, env_str
 from .log import event, failure
 
@@ -62,9 +63,7 @@ _SKILLS = []  # (name, pattern, handler, record), in the order they are tried
 _PRIORITY = {}  # skill name -> priority
 _UNLOGGED = set()  # skill names left out of the command log
 # Recently executed commands, newest last. In memory only: lost on restart.
-COMMAND_LOG_SIZE = env_int("COMMAND_LOG_SIZE", 100)
-COMMAND_LOG_SECONDS = env_float("COMMAND_LOG_HOURS", 24.0) * 3600
-_COMMANDS = deque(maxlen=max(1, COMMAND_LOG_SIZE))
+_COMMANDS = deque(maxlen=100)
 _ANNOUNCER = None
 _SPEAKER = contextvars.ContextVar("speaker", default=None)
 _SKILL_TASKS = OrderedDict()  # task ids whose reply came from a skill, newest last
@@ -74,8 +73,22 @@ _SKILL_TASKS_KEPT = 256
 # tell by ear which one answered: the same voice (SKILL_VOICE, default Alba,
 # the model's) shifted by SKILL_PITCH semitones. Positive is higher, negative lower; 0 is off.
 # Case is kept: Piper voice files are named like en_US-lessac-medium.
-VOICE = env_str("SKILL_VOICE", "alba")
-PITCH = env_float("SKILL_PITCH", 3.0)
+
+
+@config.on_change
+def _settings():
+    """SKILL_VOICE, SKILL_PITCH and COMMAND_LOG_*; rerun when the live settings
+    file changes."""
+    global VOICE, PITCH, COMMAND_LOG_SIZE, COMMAND_LOG_SECONDS, _COMMANDS
+    VOICE = env_str("SKILL_VOICE", "alba")
+    PITCH = env_float("SKILL_PITCH", 3.0)
+    COMMAND_LOG_SIZE = env_int("COMMAND_LOG_SIZE", 100)
+    COMMAND_LOG_SECONDS = env_float("COMMAND_LOG_HOURS", 24.0) * 3600
+    if _COMMANDS.maxlen != max(1, COMMAND_LOG_SIZE):
+        _COMMANDS = deque(_COMMANDS, maxlen=max(1, COMMAND_LOG_SIZE))
+
+
+_settings()
 
 
 def mark_skill_turn(task_id) -> None:

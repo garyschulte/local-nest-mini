@@ -70,7 +70,7 @@ class ProcessorTests(unittest.TestCase):
         self.assertEqual(request["body"], {
             "model": "local-model",
             "messages": [
-                {"role": "system", "content": processor.SYSTEM_PROMPT},
+                {"role": "system", "content": processor.system_prompt()},
                 {"role": "user", "content": "Hello"},
             ],
             "stream": True,
@@ -87,7 +87,7 @@ class ProcessorTests(unittest.TestCase):
         processor.respond("My name is Alex")
         processor.respond("What is my name?")
         self.assertEqual(self.api.requests[-1]["body"]["messages"], [
-            {"role": "system", "content": processor.SYSTEM_PROMPT},
+            {"role": "system", "content": processor.system_prompt()},
             {"role": "user", "content": "My name is Alex"},
             {"role": "assistant", "content": self.reply},
             {"role": "user", "content": "What is my name?"},
@@ -135,7 +135,7 @@ class ProcessorTests(unittest.TestCase):
         self.api.body = json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode()
         processor.respond("question 3")
         messages = self.api.requests[-1]["body"]["messages"]
-        self.assertEqual(messages[0]["content"], processor.SYSTEM_PROMPT)
+        self.assertEqual(messages[0]["content"], processor.system_prompt())
         self.assertIn("notes about earlier", messages[1]["content"])
         self.assertNotIn("question 0", json.dumps(messages))
 
@@ -154,7 +154,7 @@ class ProcessorTests(unittest.TestCase):
         snapshot = processor.context_snapshot()
         self.assertEqual([m["kind"] for m in snapshot["sent"]],
                          ["instructions", "summary", "message", "message"])
-        self.assertEqual(snapshot["sent"][0]["content"], processor.SYSTEM_PROMPT)
+        self.assertEqual(snapshot["sent"][0]["content"], processor.system_prompt())
         self.assertEqual(snapshot["sent"][2], {"role": "user", "kind": "message", "content": "Remember this"})
         self.assertEqual((snapshot["messages"], snapshot["exchanges"]), (2, 1))
         self.assertFalse(snapshot["idle_now"])
@@ -215,7 +215,7 @@ class ProcessorTests(unittest.TestCase):
             processor.respond("Unrelated question")
         # Only the new exchange survives the idle reset.
         self.assertEqual(self.api.requests[-1]["body"]["messages"], [
-            {"role": "system", "content": processor.SYSTEM_PROMPT},
+            {"role": "system", "content": processor.system_prompt()},
             {"role": "user", "content": "Unrelated question"},
         ])
 
@@ -234,7 +234,7 @@ class ProcessorTests(unittest.TestCase):
                 patch.object(processor.time, "time", return_value=later + 1):
             processor.respond("Next question")
         self.assertEqual(self.api.requests[-1]["body"]["messages"], [
-            {"role": "system", "content": processor.SYSTEM_PROMPT},
+            {"role": "system", "content": processor.system_prompt()},
             {"role": "system", "content": "Summary of earlier conversation:\nThey asked me to remember this."},
             {"role": "user", "content": "Next question"},
         ])
@@ -278,7 +278,7 @@ class ProcessorTests(unittest.TestCase):
                 self.assertEqual(replies, [self.reply])
                 # The new turn starts fresh, with the previous (empty) summary.
                 self.assertEqual(self.api.requests[-1]["body"]["messages"], [
-                    {"role": "system", "content": processor.SYSTEM_PROMPT},
+                    {"role": "system", "content": processor.system_prompt()},
                     {"role": "user", "content": "Next question"},
                 ])
                 self.assertTrue(processor.history_state()["summarising"])
@@ -388,7 +388,7 @@ class ProcessorTests(unittest.TestCase):
         self.assertEqual(list(self.conv.history), [])
         processor.respond("Fresh start")
         self.assertEqual(self.api.requests[-1]["body"]["messages"], [
-            {"role": "system", "content": processor.SYSTEM_PROMPT},
+            {"role": "system", "content": processor.system_prompt()},
             {"role": "user", "content": "Fresh start"},
         ])
 
@@ -674,7 +674,7 @@ class ProcessorTests(unittest.TestCase):
         self.assertFalse(body['store'])
         self.assertEqual(body['include'], ['reasoning.encrypted_content'])
         self.assertEqual(body['input'], [{'role': 'user', 'content': 'Hello'}])
-        self.assertIn(processor.SYSTEM_PROMPT, body['instructions'])
+        self.assertIn(processor.system_prompt(), body['instructions'])
         self.assertNotIn('messages', body)
         self.assertNotIn('reasoning_effort', body)
         self.assertEqual(body['tools'][0]['type'], 'function')
@@ -758,7 +758,7 @@ class ProcessorTests(unittest.TestCase):
     def test_prompt_asks_for_plain_speech_without_sound_tags(self):
         processor.respond("Hello")
         prompt = self.api.requests[-1]["body"]["messages"][0]["content"]
-        self.assertEqual(prompt, processor.SYSTEM_PROMPT)
+        self.assertEqual(prompt, processor.system_prompt())
         self.assertNotRegex(prompt, r"\[[A-Za-z-]+\]")  # no sound tags offered
         for legacy in ("<sound>", "(((", "# Voice", "# Sounds"):
             self.assertNotIn(legacy, prompt)

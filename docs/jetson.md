@@ -273,6 +273,81 @@ Other pipeline settings, rarely changed:
 | `S3_SILENCE` | 0.9 | seconds `nest-s3` waits after the last audio chunk before answering a turn that did not mark its own end |
 | `S3_NO_SPEECH` | 5.0 | seconds of audio without speech after which `nest-s3` ends the turn quietly |
 
+### Changing settings while it runs
+
+Settings come from `.env`. A change there takes effect when the containers are
+recreated; the image is not rebuilt:
+
+```sh
+docker compose -f compose.jetson.yml up -d
+```
+
+Most of the settings you tune can instead change with no restart at all, in
+`config/settings.env`. Compose mounts `config/` at `/config`, and
+`nest-assistant` and `nest-s3` check the file every two seconds:
+
+```sh
+cp config/settings.env.example config/settings.env
+# then edit, for example:
+#   S3_ENDPOINT_SILENCE=1.4
+#   PIPER_VOICE=en_US-lessac-medium
+```
+
+A line in `settings.env` overrides the same name in `.env`. Delete the line to
+go back to the `.env` value. Each change is logged as a `settings_reloaded`
+event, which lists the names that changed but not their values:
+
+```sh
+docker compose -f compose.jetson.yml logs -f nest-assistant nest-s3 | grep settings_reloaded
+```
+
+`config/settings.env.example` lists every setting the file can change, with
+its default. These cover:
+
+- the model (`LLM_BASE_URL`, `LLM_MODEL`, ...);
+- web search;
+- conversation memory;
+- end-of-speech detection (`S3_*`);
+- voices and pitch;
+- music, news, weather, timers and housekeeping.
+
+Some names in the file are ignored and listed under `ignored` in the log; set
+those in `.env` and recreate the containers. These are:
+
+- ports and paths;
+- `OUTPUT_MODE`;
+- Cast and proxy settings;
+- anything a service reads only at start-up;
+- secrets: `LLM_API_KEY`, `BRAVE_API_KEY`, `PANDORA_USER` and
+  `PANDORA_PASSWORD`. Keeping them out means `config/settings.env` holds
+  nothing secret.
+
+`config/settings.env` is in `.gitignore`.
+
+A few changes have side effects:
+
+- **`PIPER_VOICE`:** the new voice must already be in `models/fast-tts`. The
+  first reply in it pays a one-off load. A voice that is not installed falls
+  back to the voice the worker started with, and the monitor shows the voice
+  that actually spoke.
+- **`DLNA_URL`:** a change drops the old library and indexes the new server
+  straight away.
+
+#### The system prompt
+
+The model's instructions are in `config/system-prompt.md`, a plain file in the
+repo. Edit it while the stack runs and the next question uses it; the log shows
+a `system_prompt_loaded` event. The web search instructions, which depend on
+the search settings, are added after it in code.
+
+A file that is empty or unreadable is ignored: the assistant keeps the last
+prompt it loaded, and logs `system_prompt_unreadable` once. The image also
+carries a copy, used if `config/` is not mounted. Point `SYSTEM_PROMPT_FILE` in
+`.env` at another file to use that instead.
+
+The prompt is tracked in git, unlike `settings.env`, so your changes show up in
+`git diff`.
+
 ## Capture the reply template
 
 The Nest only plays replies that look exactly like Google's: an HTTP/2 gRPC

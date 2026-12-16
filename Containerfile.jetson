@@ -90,6 +90,8 @@ COPY --from=whisper-build /src/samples/jfk.wav /opt/whisper/jfk.wav
 RUN mkdir -p /app/models/stt /app/.cache /data/streams /data/tts /data/logs
 
 COPY app /app/app
+# The default system prompt, used when compose's config/ mount is missing.
+COPY config/system-prompt.md /app/config/system-prompt.md
 COPY nest_relay.py /app/nest_relay.py
 COPY start-proxy.sh /app/start-proxy.sh
 COPY start-stt.sh /app/start-stt.sh

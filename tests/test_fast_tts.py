@@ -57,10 +57,22 @@ class ResidentTTSTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "en_GB-alba-medium missing"):
             self.client.synthesize("Speech.", self.root / "x.wav")
 
-    def test_voice_is_sent_only_when_asked_for(self):
-        self.assertIsNone(self.client.synthesize("Speech.", self.root / "a.wav")["voice"])
+    def test_every_request_names_its_voice(self):
+        with patch.dict("os.environ", {"PIPER_VOICE": "en_GB-alba-medium"}):
+            self.assertEqual(self.client.synthesize("Speech.", self.root / "a.wav")["voice"],
+                             "en_GB-alba-medium")
         result = self.client.synthesize("Speech.", self.root / "b.wav", voice="en_US-lessac-medium")
         self.assertEqual(result["voice"], "en_US-lessac-medium")
+
+    def test_a_changed_piper_voice_reaches_the_running_worker(self):
+        with patch.dict("os.environ", {"PIPER_VOICE": "en_GB-alba-medium"}):
+            self.client.warm()
+        pid = self.client.proc.pid
+        with patch.dict("os.environ", {"PIPER_VOICE": "en_us-lessac-medium"}):
+            result = self.client.synthesize("Speech.", self.root / "a.wav")
+        self.assertEqual(result["voice"], "en_US-lessac-medium")
+        self.assertEqual(self.client.proc.pid, pid)  # no restart
+        self.assertEqual(self.client.model(), "Piper")  # what the worker said spoke
 
     def test_engine_names_come_from_the_worker_once_it_is_ready(self):
         self.assertEqual(self.client.model(), "Piper / en_GB-alba-medium")

@@ -201,7 +201,7 @@ class ForgetSkillTest(unittest.TestCase):
         self.assertEqual(self.conv.summary, "earlier commands")
 
     def test_the_model_is_told_it_cannot_act(self):
-        self.assertIn("Never claim to have set a timer", processor.SYSTEM_PROMPT)
+        self.assertIn("Never claim to have set a timer", processor.system_prompt())
 
     def test_reading_the_stored_summary(self):
         self.conv.history.extend([{"role": "user", "content": "hi"},

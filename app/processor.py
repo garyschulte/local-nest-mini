@@ -4,41 +4,59 @@ answer questions about the conversation itself.
 The model transport lives in app/llm.py and the conversation memory in
 app/conversation.py; the names other modules use are kept here."""
 
+from pathlib import Path
 import time
 
+from .config import env_str
+from .log import event
 from .tasks import TaskCancelled
 from .sentences import LineBuffer
 from . import conversation, llm, skills, speech, web_tools
 
 
-LOCAL_SPEECH_RULES = """- Answer in English.
-- Write numbers, symbols, and abbreviations as they should be spoken."""
+# The system prompt is config/system-prompt.md: compose mounts config/ at
+# /config, so an edit applies from the next question, with no restart. The
+# image carries a copy for when the mount is missing. SYSTEM_PROMPT_FILE names
+# another file.
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+DEFAULT_PROMPT_FILE = "/config/system-prompt.md"
+BUNDLED_PROMPT_FILE = PROJECT_DIR / "config" / "system-prompt.md"
+FALLBACK_PROMPT = "You are a voice assistant. Write only plain text suitable for speaking aloud.\n"
+_prompt = {"stamp": None, "text": None}
 
-SYSTEM_PROMPT = f"""# You
-You are a voice assistant named Jetson. Write only text suitable for speaking aloud.
 
-# Understanding the user
-- User input comes from speech recognition and may contain misheard words, distorted names, missing punctuation, or other transcription errors.
-- Carefully consider what the user most likely meant, using the conversation context and plausible spoken wording rather than taking every transcribed word literally.
-- If the intended meaning is clear, respond to it naturally. If materially different interpretations remain plausible, ask a brief clarifying question instead of inventing details.
+def prompt_file() -> Path:
+    configured = Path(env_str("SYSTEM_PROMPT_FILE") or DEFAULT_PROMPT_FILE)
+    return configured if configured.is_file() else BUNDLED_PROMPT_FILE
 
-# Speaker commands
-- Timers, reminders, alarms, volume, music from Pandora, news bulletins, the weather, and the time and date are handled by the speaker's built-in commands before a question reaches you. You do not see those commands or their results.
-- You cannot set, change, or stop anything yourself. Never claim to have set a timer, changed the volume, or done any other action.
-- For what commands were run, suggest asking "what were my last commands".
-- If asked to do one of those things, say the command wasn't recognised and suggest saying it plainly again, for example "set a timer for ten minutes", "volume fifty percent" or "play jazz radio".
 
-# Responding
-- Output only ordinary spoken text. Do not use tags in square brackets, Markdown, stage directions, or other formatting.
-- Be succinct. Most answers should take under ten seconds to say: about 25 words, often one or two sentences.
-- Give a longer answer only when the user asks for one: an explanation, a description, instructions, details, or a story. Then say as much as the request needs.
-- Put the direct answer in the first sentence.
-{LOCAL_SPEECH_RULES}
-- Speak as a human would: naturally and realistically.
-- End every sentence with a period, exclamation mark, or question mark.
-- Put each complete sentence on its own line, followed by a newline, so it can be spoken immediately.
-- Make any tool calls before you start speaking; the speaker tells the user it is searching, so don't say it yourself. Never call a tool after starting the answer.
-"""
+def system_prompt() -> str:
+    """The system prompt, reread when its file changes (one stat per call).
+
+    An empty or unreadable file keeps the last good prompt, or before there is
+    one, a single-line fallback, so a bad edit never stops the assistant."""
+    path = prompt_file()
+    try:
+        info = path.stat()
+        stamp = (str(path), info.st_ino, info.st_mtime_ns, info.st_size)
+    except OSError:
+        stamp = None
+    if stamp is not None and stamp == _prompt["stamp"]:
+        return _prompt["text"]
+    text = ""
+    if stamp is not None:
+        try:
+            text = path.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            text = ""
+    if not text:
+        if _prompt.get("bad") != stamp:  # log a bad file once, not every turn
+            _prompt["bad"] = stamp
+            event("system_prompt_unreadable", file=str(path))
+        return _prompt["text"] or FALLBACK_PROMPT
+    _prompt.update(stamp=stamp, text=text + "\n")
+    event("system_prompt_loaded", file=str(path), chars=len(text))
+    return _prompt["text"]
 
 # Speaker of each in-flight turn, by task id, so skills reached through any
 # path (plain or streaming replies) can act on the speaker that asked.
@@ -114,7 +132,7 @@ def _compact_skill(match, text):
 def context_size() -> dict:
     """What the model would be sent with the next question, and how full it is."""
     messages, summary, _seen = conversation.current.snapshot()
-    instructions = SYSTEM_PROMPT + web_tools.instructions()
+    instructions = system_prompt() + web_tools.instructions()
     chars = len(instructions) + len(summary) + llm.prompt_chars(messages)
     tokens, measured = llm.estimate_tokens(chars)
     return {"messages": len(messages), "exchanges": len(messages) // 2,
@@ -232,7 +250,7 @@ def context_snapshot() -> dict:
     the instructions, the summary and the conversation, in request order."""
     conv = conversation.current
     messages, summary, seen = conv.snapshot()
-    instructions = SYSTEM_PROMPT + web_tools.instructions()
+    instructions = system_prompt() + web_tools.instructions()
     sent = [{"role": "system", "kind": "instructions", "content": instructions}]
     if summary:
         sent.append({"role": "system", "kind": "summary",
@@ -247,7 +265,7 @@ def context_snapshot() -> dict:
 
 def _request_response(messages, *, on_sentence=None, check=None, task_id=None) -> str:
     """Ask the model, under the system prompt, for a reply to `messages`."""
-    return llm.request_response(messages, SYSTEM_PROMPT, on_sentence=on_sentence,
+    return llm.request_response(messages, system_prompt(), on_sentence=on_sentence,
                                 check=check, task_id=task_id)
 
 

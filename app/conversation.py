@@ -13,27 +13,37 @@ from collections import deque
 from pathlib import Path
 
 from . import llm
+from . import config
 from .config import env_bool, env_float, env_int, env_str
 from .log import event, failure
 
 
-HISTORY_LIMIT = env_int("HISTORY_LIMIT", 50)
-# Trim in chunks, not one message at a time. A rolling window changes the start
-# of every request, which invalidates the model's prompt cache and makes it
-# reprocess the whole conversation on each turn; dropping back to HISTORY_KEEP
-# leaves the prefix stable for many turns and pays the cost only occasionally.
-HISTORY_KEEP = env_int("HISTORY_KEEP", 8)
-# Questions far apart in time are not one conversation. 0 disables the reset.
-HISTORY_IDLE_SECONDS = env_float("HISTORY_IDLE_SECONDS", 900.0)
-# What idleness does: "compact" folds the whole conversation into the summary,
-# so it carries over to the next session; "forget" deletes it and the summary.
-HISTORY_IDLE_ACTION = env_str("HISTORY_IDLE_ACTION", "compact").lower()
+@config.on_change
+def _settings():
+    """The HISTORY_* settings; rerun when the live settings file changes."""
+    global HISTORY_LIMIT, HISTORY_KEEP, HISTORY_IDLE_SECONDS, HISTORY_IDLE_ACTION, HISTORY_SUMMARY
+    HISTORY_LIMIT = env_int("HISTORY_LIMIT", 50)
+    # Trim in chunks, not one message at a time. A rolling window changes the
+    # start of every request, which invalidates the model's prompt cache and
+    # makes it reprocess the whole conversation on each turn; dropping back to
+    # HISTORY_KEEP leaves the prefix stable for many turns and pays the cost
+    # only occasionally.
+    HISTORY_KEEP = env_int("HISTORY_KEEP", 8)
+    # Questions far apart in time are not one conversation. 0 disables the reset.
+    HISTORY_IDLE_SECONDS = env_float("HISTORY_IDLE_SECONDS", 900.0)
+    # What idleness does: "compact" folds the whole conversation into the
+    # summary, so it carries over to the next session; "forget" deletes it and
+    # the summary.
+    HISTORY_IDLE_ACTION = env_str("HISTORY_IDLE_ACTION", "compact").lower()
+    # Summarise what is trimmed instead of discarding it. The summary replaces
+    # the dropped messages, so old context survives in a few sentences rather
+    # than being lost. 0 falls back to plain truncation.
+    HISTORY_SUMMARY = env_bool("HISTORY_SUMMARY", True)
+
+
+_settings()
 IDLE_CHECK_SECONDS = 30
 IDLE_RETRY_SECONDS = 300
-# Summarise what is trimmed instead of discarding it. The summary replaces the
-# dropped messages, so old context survives in a few sentences rather than
-# being lost. 0 falls back to plain truncation.
-HISTORY_SUMMARY = env_bool("HISTORY_SUMMARY", True)
 SUMMARY_PROMPT = """Condense this conversation into notes for a voice assistant's memory.
 Keep durable facts, names, numbers, stated preferences, and anything the user asked for that is still unresolved.
 Drop greetings, filler, and questions that were answered and closed.

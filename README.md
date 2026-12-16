@@ -18,7 +18,11 @@ A Nest Mini answered by this PC instead of Google. Nothing is forwarded to Googl
 > **[docs/jetson.md](docs/jetson.md)** for setup, the host prerequisites that
 > live outside this repo, and troubleshooting, and
 > **[docs/nest-audio-offline.md](docs/nest-audio-offline.md)** for what a Nest
-> Audio needs in order to boot with nothing forwarded to Google. The sections below describe the
+> Audio needs in order to boot with nothing forwarded to Google. Most tuning
+> settings, and the system prompt (`config/system-prompt.md`), can change
+> without a restart in `config/` (see
+> [Changing settings while it runs](docs/jetson.md#changing-settings-while-it-runs)).
+> The sections below describe the
 > original local-infra/Podman deployment.
 
 ```

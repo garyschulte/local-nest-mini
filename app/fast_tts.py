@@ -96,7 +96,7 @@ class FastTTS:
             [str(self.python), "-I", str(self.worker), "--assets", str(self.assets),
              "--threads", str(self.threads)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1,
-            env={**os.environ, "HF_HUB_OFFLINE": "1"})
+            env={**os.environ, "HF_HUB_OFFLINE": "1", "PIPER_VOICE": piper_voice()})
 
         def read(pipe):
             try:
@@ -133,9 +133,10 @@ class FastTTS:
             check()
             self._start(check)
             self.request_id += 1
-            request = {"id": self.request_id, "text": text, "output": str(output)}
-            if voice:
-                request["voice"] = voice
+            # Always name the voice: PIPER_VOICE can change while the worker
+            # runs, and the worker loads another voice on first use.
+            request = {"id": self.request_id, "text": text, "output": str(output),
+                       "voice": voice or piper_voice()}
             self.proc.stdin.write(json.dumps(request) + "\n")
             self.proc.stdin.flush()
             sent = self.request_id
@@ -144,6 +145,8 @@ class FastTTS:
             check()
             if not result.get("ok"):
                 raise RuntimeError(result.get("error", "Speech generation failed"))
+            if not voice and result.get("engine"):
+                self.engines["en"] = result["engine"]  # the voice that really spoke
             if not Path(output).is_file():
                 raise RuntimeError("Speech worker returned no audio file")
             return result

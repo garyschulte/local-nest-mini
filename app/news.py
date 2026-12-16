@@ -20,12 +20,22 @@ import urllib.request
 import xml.etree.ElementTree as ElementTree
 
 from .config import env_float, env_str
-from . import music, player, skills, speech
+from . import config, music, player, skills, speech
 from .log import failure
 
 DEFAULT_FEEDS = ("npr=https://feeds.npr.org/500005/podcast.xml,"
                  "bbc=https://podcasts.files.bbci.co.uk/p02nq0gn.rss")
-TIMEOUT = env_float("NEWS_TIMEOUT", 8.0)
+
+
+@config.on_change
+def _settings():
+    """NEWS_TIMEOUT; rerun when the live settings file changes (NEWS_FEEDS is
+    read on each request)."""
+    global TIMEOUT
+    TIMEOUT = env_float("NEWS_TIMEOUT", 8.0)
+
+
+_settings()
 CACHE_SECONDS = 300
 # Other ways of saying a feed's name.
 _ALIASES = {"npr": ("npr", "n p r", "national public radio", "npr news now"),

@@ -26,13 +26,24 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
+from . import config
 from .config import env_float, env_str
 from . import skills
 from .log import event
 
-DLNA_URL = env_str("DLNA_URL")
-REFRESH_SECONDS = env_float("LIBRARY_REFRESH_HOURS", 6.0) * 3600
-TIMEOUT = env_float("DLNA_TIMEOUT", 15.0)
+
+
+@config.on_change
+def _settings():
+    """DLNA_URL, LIBRARY_REFRESH_HOURS and DLNA_TIMEOUT; rerun when the live
+    settings file changes."""
+    global DLNA_URL, REFRESH_SECONDS, TIMEOUT
+    DLNA_URL = env_str("DLNA_URL")
+    REFRESH_SECONDS = env_float("LIBRARY_REFRESH_HOURS", 6.0) * 3600
+    TIMEOUT = env_float("DLNA_TIMEOUT", 15.0)
+
+
+_settings()
 PAGE = 200
 SERVICE = "urn:schemas-upnp-org:service:ContentDirectory:1"
 NS = {"didl": "urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/",
@@ -89,10 +100,14 @@ def parse_didl(text):
 class Server:
     """Minimal ContentDirectory client: description, Search, Browse."""
 
-    def __init__(self, description_url, timeout=TIMEOUT):
+    def __init__(self, description_url, timeout=None):
         self.description_url = description_url
-        self.timeout = timeout
+        self._timeout = timeout
         self._control = None
+
+    @property
+    def timeout(self):
+        return self._timeout or TIMEOUT
 
     def control_url(self):
         if self._control is None:
@@ -163,9 +178,24 @@ class Library:
         self.refreshed_at = 0.0
         self.lock = threading.Lock()
         self._thread = None
+        self._wake = threading.Event()
 
     def configured(self):
         return self.server is not None
+
+    def use(self, url):
+        """Switch to the DLNA server at url (none when empty) if it is another
+        one: forget the old server's songs and index the new one."""
+        current = getattr(self.server, "description_url", None)
+        if (url or None) == current:
+            return
+        with self.lock:
+            self.server = Server(url) if url else None
+            self.songs = []
+            self.refreshed_at = 0.0
+        event("library_server_changed", configured=self.configured())
+        self.start()
+        self._wake.set()
 
     def load(self):
         if self.cache is None:
@@ -178,8 +208,11 @@ class Library:
             self.songs = []
 
     def refresh(self):
-        songs = self.server.songs()
+        server = self.server
+        songs = server.songs()
         with self.lock:
+            if self.server is not server:  # switched to another server meanwhile
+                return 0
             self.songs = songs
             self.refreshed_at = time.time()
         if self.cache is not None:
@@ -196,12 +229,14 @@ class Library:
             return
         def run():
             while True:
-                if time.time() - self.refreshed_at >= REFRESH_SECONDS or not self.songs:
+                if self.server is not None and (
+                        time.time() - self.refreshed_at >= REFRESH_SECONDS or not self.songs):
                     try:
                         self.refresh()
                     except Exception as exc:
                         event("library_refresh_failed", error=f"{type(exc).__name__}: {exc}"[-300:])
-                time.sleep(min(REFRESH_SECONDS, 600))
+                self._wake.wait(min(REFRESH_SECONDS, 600))
+                self._wake.clear()
         self._thread = threading.Thread(target=run, name="library", daemon=True)
         self._thread.start()
 
@@ -261,3 +296,8 @@ class Library:
 
 
 LIBRARY = Library()
+
+
+@config.on_change
+def _follow_dlna_url():
+    LIBRARY.use(DLNA_URL)

@@ -54,6 +54,7 @@ import time
 import urllib.request
 import uuid
 
+from . import config
 from .config import env_float, env_str
 from . import player, skills, speech
 from .log import event, failure
@@ -70,13 +71,23 @@ PARTNER = {
     "ENCRYPTION_KEY": env_str("PANDORA_ENCRYPTION_KEY", "6#26FRL$ZWD"),
     "API_HOST": env_str("PANDORA_API_HOST", "tuner.pandora.com/services/json/"),
 }
-# "mp3" asks for Pandora's 128 kbit/s MP3, which needs a paid subscription.
-AUDIO = env_str("PANDORA_AUDIO", "default").lower()
-NETWORK_TIMEOUT = env_float("PANDORA_TIMEOUT", 15.0)
-# After a reply has been spoken, wait this long before the music comes back.
-RESUME_GUARD = env_float("MUSIC_RESUME_GUARD", 0.7)
-# A wake word with no reply (or a lost one) holds the music at most this long.
-HOLD_SECONDS = env_float("MUSIC_HOLD_SECONDS", 60.0)
+
+
+@config.on_change
+def _settings():
+    """PANDORA_AUDIO, PANDORA_TIMEOUT and MUSIC_*; rerun when the live settings
+    file changes. The Pandora login stays in .env."""
+    global AUDIO, NETWORK_TIMEOUT, RESUME_GUARD, HOLD_SECONDS
+    # "mp3" asks for Pandora's 128 kbit/s MP3, which needs a paid subscription.
+    AUDIO = env_str("PANDORA_AUDIO", "default").lower()
+    NETWORK_TIMEOUT = env_float("PANDORA_TIMEOUT", 15.0)
+    # After a reply has been spoken, wait this long before the music comes back.
+    RESUME_GUARD = env_float("MUSIC_RESUME_GUARD", 0.7)
+    # A wake word with no reply (or a lost one) holds the music at most this long.
+    HOLD_SECONDS = env_float("MUSIC_HOLD_SECONDS", 60.0)
+
+
+_settings()
 STATION_CACHE_SECONDS = 600
 # Tracks to queue ahead: Pandora returns a few per request.
 QUEUE_LOW = 1
@@ -159,13 +170,13 @@ def _codec(path):
     return result.stdout.decode(errors="replace").strip().lower()
 
 
-def download(url, directory, *, mp3=False, timeout=NETWORK_TIMEOUT):
+def download(url, directory, *, mp3=False, timeout=None):
     """Fetch a track and store it as .m4a (AAC, copied) or .mp3. Returns the path."""
     directory = Path(directory)
     stem = f"music-{uuid.uuid4().hex}"
     raw = directory / f"{stem}.download"
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as reply, raw.open("wb") as out:
+        with urllib.request.urlopen(url, timeout=timeout or NETWORK_TIMEOUT) as reply, raw.open("wb") as out:
             shutil.copyfileobj(reply, out)
         codec = _codec(raw)
         if codec == "mp3" and not mp3:

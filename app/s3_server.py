@@ -31,6 +31,7 @@ from h2.events import (
 
 from app.native import build_response, _frames, _fields, _field, _frame
 from app import endpoint
+from app import config
 from app.config import data_dir, env_float, env_int, env_path, env_str
 from app.control import CONTROL
 from app.log import journal
@@ -46,7 +47,16 @@ NO_SPEECH_TEMPLATE = env_path("NATIVE_NOSPEECH_TEMPLATE", DATA_DIR / "native-nos
 ASSISTANT_URL = env_str("ASSISTANT_URL", "http://127.0.0.1:8099")
 S3_HOST = "assistant-s3-pa.googleapis.com"
 S3_PORT = env_int("S3_SERVER_PORT", 18444)
-SILENCE = env_float("S3_SILENCE", 0.9)
+
+
+@config.on_change
+def _settings():
+    """S3_SILENCE; rerun when the live settings file changes."""
+    global SILENCE
+    SILENCE = env_float("S3_SILENCE", 0.9)
+
+
+_settings()
 ENDPOINT_INTERVAL = 0.2
 MAX_BODY = 8 * 1024 * 1024
 MODEL_LOCK = threading.Lock()
@@ -673,6 +683,7 @@ async def main():
     tls_logger = logging.getLogger("asyncio")
     tls_logger.setLevel(logging.DEBUG)
     tls_logger.addHandler(TLSHandshakeLog())
+    config.watch()
     server = Server()
     srv = await asyncio.start_server(server.handle, "127.0.0.1", S3_PORT, ssl=context)
     log("s3_server_started", port=S3_PORT, template=str(TEMPLATE))

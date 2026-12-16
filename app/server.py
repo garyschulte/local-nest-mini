@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from . import config
 from .config import data_dir, env_bool, env_float, env_int, env_path, env_str
 from .log import failure
 from .monitor import start_monitor
@@ -44,11 +45,22 @@ WHISPER_GPU_BIN = env_str("WHISPER_GPU_BIN")
 # Optional resident whisper.cpp server (keeps the model loaded and the GPU warm).
 # When it fails, transcription falls back to the CLI binaries above.
 WHISPER_SERVER_URL = env_str("WHISPER_SERVER_URL").rstrip("/")
-WHISPER_SERVER_TIMEOUT = env_float("WHISPER_SERVER_TIMEOUT", 30.0)
-# Greedy decoding by default: whisper-cli otherwise uses a 5-wide beam search,
-# five times the decoder work for little gain on short voice commands.
-STT_BEAM_SIZE = env_int("STT_BEAM_SIZE", 1)
-STT_BEST_OF = env_int("STT_BEST_OF", 1)
+
+
+@config.on_change
+def _settings():
+    """Settings that may change while running (see config.LIVE); rerun when the
+    live settings file changes."""
+    global WHISPER_SERVER_TIMEOUT, STT_BEAM_SIZE, STT_BEST_OF, NATIVE_BITRATE
+    WHISPER_SERVER_TIMEOUT = env_float("WHISPER_SERVER_TIMEOUT", 30.0)
+    # Greedy decoding by default: whisper-cli otherwise uses a 5-wide beam
+    # search, five times the decoder work for little gain on short commands.
+    STT_BEAM_SIZE = env_int("STT_BEAM_SIZE", 1)
+    STT_BEST_OF = env_int("STT_BEST_OF", 1)
+    NATIVE_BITRATE = env_str("NATIVE_BITRATE", "32k")
+
+
+_settings()
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 FAST_TTS = FastTTS(
     env_str("FAST_TTS_PYTHON", str(PROJECT_DIR / "models/fast-tts-env/bin/python")),
@@ -65,7 +77,6 @@ STT_THREADS = env_int("STT_THREADS", 6)
 FFMPEG_THREADS = ("-threads", "1", "-filter_threads", "1")
 MAX_BODY = env_int("MAX_BODY", 32 * 1024 * 1024)
 OUTPUT_MODE = env_str("OUTPUT_MODE", "cast").lower()
-NATIVE_BITRATE = env_str("NATIVE_BITRATE", "32k")
 NATIVE_TEMPLATE = env_path("NATIVE_TEMPLATE", DATA_DIR / "native-template.bin")
 MONITOR_HOST = env_str("MONITOR_HOST", "127.0.0.1")
 MONITOR_PORT = env_int("MONITOR_PORT", 53412)
@@ -824,6 +835,7 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     TASKS.enable_history(DATA_DIR / "pipeline-history.sqlite3")
     housekeeping.start(DATA_DIR, TTS_DIR, TASKS.history)
+    config.watch()
     skills.set_announcer(announce)
     # The conversation survives restarts unless HISTORY_FILE is "off".
     history_file = env_str("HISTORY_FILE", str(DATA_DIR / "conversation.json"))
