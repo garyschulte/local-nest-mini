@@ -21,9 +21,10 @@ import os
 import sys
 from pathlib import Path
 
+from app.config import data_dir
 from app.bootstrap import captured_account_ids, token_response
 
-DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
+DATA_DIR = data_dir()
 OUTPUT = DATA_DIR / "offline-account-ids.json"
 
 

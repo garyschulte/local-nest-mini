@@ -10,14 +10,14 @@ the threshold but too brief to count, '.' is quiet.
 
 from __future__ import annotations
 
-import os
 import sys
 from pathlib import Path
 
+from app.config import data_dir
 from app import endpoint
 from app.s3_audio import extract_query_audio
 
-DATA_DIR = Path(os.environ.get("DATA_DIR", "data"))
+DATA_DIR = data_dir()
 
 
 def replay(levels):

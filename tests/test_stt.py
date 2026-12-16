@@ -29,7 +29,7 @@ class TranscriptionTests(unittest.TestCase):
                  patch.object(server, "WHISPER_GPU_BIN", "whisper-vulkan"), \
                  patch.object(server, "_prepare_audio", side_effect=self.prepare_wav), \
                  patch.object(server, "_run", side_effect=[gpu, cpu]) as run:
-                self.assertEqual(server.transcribe_audio(Path("source"), "en"), "Hello.")
+                self.assertEqual(server.transcribe_audio(Path("source")), "Hello.")
         gpu_call, cpu_call = run.call_args_list
         self.assertEqual(gpu_call.args[0][0], "whisper-vulkan")
         self.assertEqual(cpu_call.args[0][0], server.WHISPER_BIN)
@@ -47,7 +47,7 @@ class TranscriptionTests(unittest.TestCase):
                  patch.object(server, "WHISPER_SERVER_URL", ""), \
                  patch.object(server, "_prepare_audio", side_effect=self.prepare_wav), \
                  patch.object(server, "_run", return_value=cpu) as run:
-                self.assertEqual(server.transcribe_audio(Path("source"), "en"), "Hello.")
+                self.assertEqual(server.transcribe_audio(Path("source")), "Hello.")
         args = run.call_args.args[0]
         self.assertEqual(args[args.index("-bs") + 1], 1)
         self.assertEqual(args[args.index("-bo") + 1], 1)
@@ -72,7 +72,7 @@ class TranscriptionTests(unittest.TestCase):
                  patch.object(server.urllib.request, "urlopen",
                               return_value=Response(b'{"text": " Hello there.\\n"}')) as urlopen, \
                  patch.object(server, "_run") as run:
-                self.assertEqual(server.transcribe_audio(Path("source"), "en"), "Hello there.")
+                self.assertEqual(server.transcribe_audio(Path("source")), "Hello there.")
         run.assert_not_called()
         request = urlopen.call_args.args[0]
         self.assertEqual(request.full_url, "http://stt/inference")
@@ -92,7 +92,7 @@ class TranscriptionTests(unittest.TestCase):
                  patch.object(server.urllib.request, "urlopen",
                               side_effect=ConnectionRefusedError("refused")), \
                  patch.object(server, "_run", return_value=cpu) as run:
-                self.assertEqual(server.transcribe_audio(Path("source"), "en"), "Hello.")
+                self.assertEqual(server.transcribe_audio(Path("source")), "Hello.")
         self.assertEqual(run.call_args.args[0][0], server.WHISPER_BIN)
 
     def test_interrupted_vulkan_run_does_not_start_cpu(self):
@@ -104,5 +104,5 @@ class TranscriptionTests(unittest.TestCase):
                  patch.object(server, "_prepare_audio", side_effect=self.prepare_wav), \
                  patch.object(server, "_run", side_effect=TaskCancelled) as run:
                 with self.assertRaises(TaskCancelled):
-                    server.transcribe_audio(Path("source"), "en")
+                    server.transcribe_audio(Path("source"))
             run.assert_called_once()

@@ -9,7 +9,6 @@ import sys
 import time
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
 from pathlib import Path
 from mitmproxy import http, tls
 
@@ -17,10 +16,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from app.native import build_response
 from app.s3_audio import extract_flac_segments, extract_query_audio, strip_wake_word
 from app.bootstrap import load_token_response
+from app.config import data_dir, env_bool, env_int, env_path, env_str
+from app.log import journal
 
-DATA_DIR = Path(os.environ.get('DATA_DIR', '/data'))
+DATA_DIR = data_dir()
 STREAMS = DATA_DIR / 'streams'
-TTS = Path(os.environ.get('TTS_DIR', str(DATA_DIR / 'tts')))
+TTS = env_path('TTS_DIR', DATA_DIR / 'tts')
 LOGS = DATA_DIR / 'logs'
 # Which speaker owns each tunnel into the local S3 endpoint: file name is the
 # proxy's local port, which is the peer port nest-s3 sees; content is the
@@ -41,34 +42,34 @@ BLOCK_HOSTS = ('dl.google.com', 'ota.googlezip.net', 'redirector.gvt1.com', 'upd
 # Hosts that pin their certificates and refuse the forged chain. They are
 # tunnelled to Google as raw TCP (never decrypted) when ALLOW_GOOGLE_UPSTREAM=1.
 # The Nest blocks on these before it will start a voice turn.
-PASSTHROUGH_HOSTS = tuple(part.strip().lower() for part in os.environ.get(
+PASSTHROUGH_HOSTS = tuple(part.strip().lower() for part in env_str(
     'PASSTHROUGH_HOSTS', 'play.googleapis.com').split(',') if part.strip())
 # Tunnel the pinned hosts even with Google upstream otherwise disabled. A Nest
 # needs them at boot; without them it never finishes starting up.
-PASSTHROUGH_ALWAYS = os.environ.get('PASSTHROUGH_ALWAYS', '0') == '1'
+PASSTHROUGH_ALWAYS = env_bool('PASSTHROUGH_ALWAYS', False)
 # Hosts refused at the TCP layer instead of being offered a forged certificate.
 # A pinned client reads a certificate error as a fault and retries forever; a
 # dead connection may read as "offline" and let it carry on degraded. Checked
 # before PASSTHROUGH_HOSTS, so a host listed in both is refused.
-BLACKHOLE_HOSTS = tuple(part.strip().lower() for part in os.environ.get(
+BLACKHOLE_HOSTS = tuple(part.strip().lower() for part in env_str(
     'BLACKHOLE_HOSTS', '').split(',') if part.strip())
-ASSISTANT_URL = os.environ.get('ASSISTANT_URL', 'http://127.0.0.1:8099').rstrip('/')
-ASSISTANT_ENABLED = os.environ.get('ASSISTANT_ENABLED', '1').lower() in {'1', 'true', 'yes'}
-OUTPUT_MODE = os.environ.get('OUTPUT_MODE', 'cast').lower()
-ALLOW_GOOGLE_UPSTREAM = os.environ.get('ALLOW_GOOGLE_UPSTREAM', '0') == '1'
-S3_SERVER_PORT = int(os.environ.get('S3_SERVER_PORT', '18444'))
-OFFLINE_BOOTSTRAP_ENABLED = os.environ.get('OFFLINE_BOOTSTRAP_ENABLED', '1') == '1'
-NATIVE_TEMPLATE = Path(os.environ.get('NATIVE_TEMPLATE', str(DATA_DIR / 'native-template.bin')))
+ASSISTANT_URL = env_str('ASSISTANT_URL', 'http://127.0.0.1:8099').rstrip('/')
+ASSISTANT_ENABLED = env_bool('ASSISTANT_ENABLED', True)
+OUTPUT_MODE = env_str('OUTPUT_MODE', 'cast').lower()
+ALLOW_GOOGLE_UPSTREAM = env_bool('ALLOW_GOOGLE_UPSTREAM', False)
+S3_SERVER_PORT = env_int('S3_SERVER_PORT', 18444)
+OFFLINE_BOOTSTRAP_ENABLED = env_bool('OFFLINE_BOOTSTRAP_ENABLED', True)
+NATIVE_TEMPLATE = env_path('NATIVE_TEMPLATE', DATA_DIR / 'native-template.bin')
 # Captured Cast base config, replayed offline. A rebooted Nest fetches this
 # before it will accept a voice turn and refuses to start on a 503.
-CAST_BASECONFIG = Path(os.environ.get('CAST_BASECONFIG', str(DATA_DIR / 'cast-baseconfig.bin')))
+CAST_BASECONFIG = env_path('CAST_BASECONFIG', DATA_DIR / 'cast-baseconfig.bin')
 BASECONFIG_PATH = '/cast/chromecast/device/baseconfig'
 # Narrow exceptions to offline mode: comma-separated "host" or "host/path-prefix"
 # entries forwarded to Google while every other request stays local or blocked.
 # Template capture uses it for the Nest's OAuth token refresh only.
 UPSTREAM_ALLOW = tuple(
     (entry.split('/', 1)[0].lower(), '/' + entry.split('/', 1)[1] if '/' in entry else '/')
-    for entry in (part.strip() for part in os.environ.get('UPSTREAM_ALLOW', '').split(','))
+    for entry in (part.strip() for part in env_str('UPSTREAM_ALLOW').split(','))
     if entry)
 CAST_ASSETS = {
     '/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js': 'cast_receiver_framework.js',
@@ -101,10 +102,7 @@ def capture_chunk(kind, flow_id):
 
 
 def log(kind, **fields):
-    line = json.dumps(dict(time=datetime.now(timezone.utc).isoformat(), kind=kind, **fields))
-    with (LOGS / 'proxy-events.jsonl').open('a') as out:
-        out.write(line + '\n')
-    print(line, flush=True)
+    journal(LOGS / 'proxy-events.jsonl', kind, **fields)
 
 
 def firmware_blocked(host, path):
@@ -160,14 +158,13 @@ def assistant_query(audio, flow_id, byte_count, segment_sizes, received=None):
         _assistant('/task/start', json.dumps(start).encode(), 'application/json')
     except Exception as exc:
         log('task_start_error', error=f'{type(exc).__name__}: {exc}', flow=flow_id)
-    text = _assistant('/transcribe?lang=en', audio, 'application/octet-stream', task_id).get('text', '')
+    text = _assistant('/transcribe', audio, 'application/octet-stream', task_id).get('text', '')
     query = strip_wake_word(text)
     if not query:
         log('local_wake_only', text=text, task_id=task_id)
         return None
     result = _assistant('/answer', json.dumps({
         'text': query,
-        'lang': 'en',
         'play': OUTPUT_MODE == 'cast',
         'task_id': task_id,
     }).encode(), 'application/json', task_id)

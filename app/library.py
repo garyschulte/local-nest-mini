@@ -17,7 +17,6 @@ from dataclasses import asdict, dataclass
 import difflib
 import html
 import json
-import os
 from pathlib import Path
 import random
 import re
@@ -27,21 +26,19 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
+from .config import env_float, env_str
 from . import skills
+from .log import event
 
-DLNA_URL = os.environ.get("DLNA_URL", "").strip()
-REFRESH_SECONDS = float(os.environ.get("LIBRARY_REFRESH_HOURS", "6")) * 3600
-TIMEOUT = float(os.environ.get("DLNA_TIMEOUT", "15"))
+DLNA_URL = env_str("DLNA_URL")
+REFRESH_SECONDS = env_float("LIBRARY_REFRESH_HOURS", 6.0) * 3600
+TIMEOUT = env_float("DLNA_TIMEOUT", 15.0)
 PAGE = 200
 SERVICE = "urn:schemas-upnp-org:service:ContentDirectory:1"
 NS = {"didl": "urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/",
       "dc": "http://purl.org/dc/elements/1.1/",
       "upnp": "urn:schemas-upnp-org:metadata-1-0/upnp/",
       "device": "urn:schemas-upnp-org:device-1-0"}
-
-
-def log(kind, **fields):
-    print(json.dumps({"kind": kind, **fields}), flush=True)
 
 
 @dataclass
@@ -190,7 +187,7 @@ class Library:
             temporary.write_text(json.dumps({"refreshed_at": self.refreshed_at,
                                              "songs": [asdict(song) for song in songs]}))
             temporary.replace(self.cache)
-        log("library_refreshed", songs=len(songs))
+        event("library_refreshed", songs=len(songs))
         return len(songs)
 
     def start(self):
@@ -203,7 +200,7 @@ class Library:
                     try:
                         self.refresh()
                     except Exception as exc:
-                        log("library_refresh_failed", error=f"{type(exc).__name__}: {exc}"[-300:])
+                        event("library_refresh_failed", error=f"{type(exc).__name__}: {exc}"[-300:])
                 time.sleep(min(REFRESH_SECONDS, 600))
         self._thread = threading.Thread(target=run, name="library", daemon=True)
         self._thread.start()

@@ -23,9 +23,11 @@ from pathlib import Path
 
 from mitmproxy.io import FlowReader
 
-DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
-FLOW_FILE = Path(os.environ.get("PROXY_FLOW_FILE", str(DATA_DIR / "nest-traffic.mitm")))
-OUTPUT = Path(os.environ.get("CAST_BASECONFIG", str(DATA_DIR / "cast-baseconfig.bin")))
+from app.config import data_dir, env_path
+
+DATA_DIR = data_dir()
+FLOW_FILE = env_path("PROXY_FLOW_FILE", DATA_DIR / "nest-traffic.mitm")
+OUTPUT = env_path("CAST_BASECONFIG", DATA_DIR / "cast-baseconfig.bin")
 PATH = "/cast/chromecast/device/baseconfig"
 
 

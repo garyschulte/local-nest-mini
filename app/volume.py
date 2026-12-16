@@ -16,8 +16,7 @@ the speaker's own volume, so its spoken replies follow it too.
 
 import re
 
-from . import player, skills
-from .timers import _digits, _words
+from . import player, skills, speech
 
 STEP = 0.1
 BIG_STEP = 0.2
@@ -34,7 +33,7 @@ def parse_level(text):
     plain = re.sub(r"\s+", " ", (text or "").lower().replace("-", " ")).strip()
     if plain in NAMED:  # before digits, or "three quarters" becomes "3 quarters"
         return NAMED[plain]
-    words = re.sub(r"\s+", " ", _digits(f" {plain} ")).strip()
+    words = re.sub(r"\s+", " ", speech.digits(f" {plain} ")).strip()
     words = re.sub(r"\s*(?:per cent|percent)$", " percent", words)
     match = re.fullmatch(r"(\d+(?:\.\d+)?)( percent)?", words)
     if not match:
@@ -50,7 +49,7 @@ def parse_level(text):
 
 
 def say_level(level):
-    return f"{_words(int(round(level * 100)))} percent"
+    return f"{speech.words(int(round(level * 100)))} percent"
 
 
 def _speaker():
@@ -77,9 +76,11 @@ def _apply(change):
 # Anything before "volume" is allowed ("I want the volume at 40 percent"); a
 # level that does not parse declines, so "turn the volume up" falls through.
 @skills.skill("volume_set",
-              r"(?:.*? )?(?:the )?volume(?: level)?(?: to| at)? (?P<level>.+)")
+              r"(?:.*? )?(?:the )?volume(?: level)?(?: to| at)? (?P<level>.+)",
+              priority=skills.VOLUME)
 # A bare percentage is a volume command whose start was clipped ("to 65 percent").
-@skills.skill("volume_set_clipped", r"(?:to |at )?(?P<level>\S+(?: \S+)? percent)")
+@skills.skill("volume_set_clipped", r"(?:to |at )?(?P<level>\S+(?: \S+)? percent)",
+              priority=skills.VOLUME)
 def _set(match, text):
     level = parse_level(match.group("level"))
     if level is None:
@@ -95,7 +96,8 @@ _AMOUNT = r"(?: (?P<amount>a (?:bit|little|lot)|a little bit|much))?"
               + r"|(?:turn|crank) (?:it |that |the sound |the music )?(?P<dir2>up|down)"
               + _AMOUNT.replace("amount>", "amount2>")
               + r"|(?:make it |be |speak |talk )?(?P<amount3>a (?:bit|little|lot) |a little bit |much )?"
-                r"(?P<cmp>louder|quieter|softer)")
+                r"(?P<cmp>louder|quieter|softer)",
+                priority=skills.VOLUME)
 def _step(match, text):
     groups = match.groupdict()
     up = (groups["dir"] or groups["dir2"]) == "up" or groups["cmp"] == "louder"
@@ -109,7 +111,8 @@ def _step(match, text):
 
 
 @skills.skill("volume_mute",
-              r"(?P<action>mute|unmute)(?: (?:the )?(?:speaker|volume|sound|audio))?")
+              r"(?P<action>mute|unmute)(?: (?:the )?(?:speaker|volume|sound|audio))?",
+              priority=skills.VOLUME)
 def _mute(match, text):
     muted = match.group("action") == "mute"
     return _apply(lambda speaker: (speaker.set_muted(muted), "Muted." if muted else "Unmuted.")[1])
@@ -117,7 +120,8 @@ def _mute(match, text):
 
 @skills.skill("volume_query",
               r"what(?:'s| is)(?: the)?(?: current)? volume(?: level| set to| at)?"
-              r"|how loud is it|what volume is it(?: at| set to)?", log=False)
+              r"|how loud is it|what volume is it(?: at| set to)?", log=False,
+              priority=skills.VOLUME)
 def _query(match, text):
     def report(speaker):
         level, muted = speaker.volume()

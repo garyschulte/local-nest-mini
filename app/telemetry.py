@@ -4,14 +4,7 @@ import math
 from pathlib import Path
 
 
-# USD per million tokens. Voice Live bills speech and text through its tier.
-# https://learn.microsoft.com/azure/ai-services/speech-service/voice-live#pricing
-# https://prices.azure.com/api/retail/prices (Azure Speech, East US, USD)
-VOICE_LIVE_RATES = {
-    "gpt-6.1-sol": ((4, .4, 16), (17, .4, 31)),
-    "gpt-6-luna": ((.11, .04, .44), (15, .04, 25)),
-}
-# Global Standard, short-context Azure OpenAI rates, outside Voice Live.
+# USD per million tokens: Global Standard, short-context Azure OpenAI rates.
 # https://techcommunity.microsoft.com/blog/azure-ai-foundry-blog/introducing-gpt-6-1-sol-in-microsoft-foundry-advanced-intelligence-optimized-for/4560811
 # https://azure.microsoft.com/blog/gpt-6-astra-sol-and-luna-for-production-agents-in-microsoft-foundry/
 TEXT_RATES = {"gpt-6.1-sol": (2, .1, 10), "gpt-6-luna": (.1, .01, .5)}
@@ -34,28 +27,6 @@ def _usage(input_tokens, cached_tokens, output_tokens, rates, reported=None):
                 + output_tokens * rates[2]) / 1_000_000
         result.update(cost_usd=cost, cost_estimated=True)
     return result
-
-
-def voice_usage(payload, model):
-    usage = payload.get("usage") or {}
-    inputs = usage.get("input_token_details") or {}
-    outputs = usage.get("output_token_details") or {}
-    cached = inputs.get("cached_tokens_details") or {}
-    text_rate, audio_rate = VOICE_LIVE_RATES.get(model, (None, None))
-    text_output = number(outputs.get("text_tokens"))
-    audio_output = number(outputs.get("audio_tokens"))
-    total_output = number(usage.get("output_tokens"))
-    if audio_output is not None and total_output is not None and total_output >= audio_output:
-        text_output = total_output - audio_output
-    return {
-        "transcribe": _usage(number(inputs.get("audio_tokens")), number(cached.get("audio_tokens")),
-                             0, audio_rate, number(usage.get("transcription_cost_usd"))),
-        "process": _usage(number(inputs.get("text_tokens")), number(cached.get("text_tokens")),
-                          text_output, text_rate,
-                          number(usage.get("llm_cost_usd"))),
-        "tts": _usage(0, 0, audio_output, audio_rate,
-                      number(usage.get("tts_cost_usd"))),
-    }
 
 
 def text_usage(payload, model, host):

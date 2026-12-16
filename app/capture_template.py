@@ -17,10 +17,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+from app.config import data_dir, env_path
 from app.native import build_response
 
-DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
-TEMPLATE = Path(os.environ.get("NATIVE_TEMPLATE", str(DATA_DIR / "native-template.bin")))
+DATA_DIR = data_dir()
+TEMPLATE = env_path("NATIVE_TEMPLATE", DATA_DIR / "native-template.bin")
 
 
 def test_clip() -> bytes:

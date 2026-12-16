@@ -8,13 +8,14 @@ outside this package can add its own with help_topics.add(...).
 write a poem" still reaches it.
 """
 
-import os
 import re
 
-from . import skills, web_tools
+from . import music, news, player, skills, speech, weather, web_tools
+from .library import LIBRARY
 
 _TOPICS = {}     # key -> (title, detail: text, or a function returning it)
 _HIDDEN = set()  # topics reachable by name but not listed in the overview
+_LISTED = {}     # key -> function: whether the overview lists the topic now
 _ALIASES = {}    # spoken name -> key
 
 
@@ -24,16 +25,19 @@ def skill_voice():
         return "a lower voice"
     if skills.PITCH > 0:
         return "a higher voice"
-    if skills.VOICE and skills.VOICE != "alba":
+    if skills.own_voice():
         return "a different voice"
     return None
 
 
 def add(key, title, detail, aliases=(), *, listed=True):
     """Register a help topic. title is how the overview names it; listed=False
-    keeps it out of the overview, for a topic another one points to."""
+    keeps it out of the overview, for a topic another one points to. listed may
+    be a function, asked each time the overview is given."""
     _TOPICS[key] = (title, detail)
-    if not listed:
+    if callable(listed):
+        _LISTED[key] = listed
+    elif not listed:
         _HIDDEN.add(key)
     for name in (key, title, *aliases):
         _ALIASES[name.lower()] = key
@@ -83,6 +87,20 @@ add("forget", "forgetting everything",
              "clear", "clearing", "wipe", "start over", "starting over", "new conversation"),
     listed=False)
 
+
+# Whether music, weather and news are set up is the owning module's call.
+def _music_listed():
+    return music.has_account() or LIBRARY.configured()
+
+
+def _weather_listed():
+    return weather.configured()
+
+
+def _news_listed():
+    return news.enabled() and player.ENABLED
+
+
 add("music", "music",
     "Say play and a song, an album, or an artist, like play the album Abbey Road. "
     "Your own music library comes first, then Pandora. "
@@ -101,7 +119,7 @@ add("music", "music",
     "The music pauses while you talk to me and comes back after my answer.",
     aliases=("pandora", "radio", "songs", "song", "stations", "playing music", "music commands",
              "music from pandora", "library", "music library", "my music"),
-    listed=bool(os.environ.get("PANDORA_USER", "").strip() or os.environ.get("DLNA_URL", "").strip()))
+    listed=_music_listed)
 
 
 add("weather", "the weather",
@@ -111,8 +129,7 @@ add("weather", "the weather",
     "Ask what's the hourly forecast, for today, tomorrow, or this afternoon. "
     "Add in and a place for somewhere else, like what's the weather in Paris.",
     aliases=("forecast", "weather forecast", "rain", "temperature", "hourly forecast"),
-    listed=bool(os.environ.get("WEATHER_LOCATION", "").strip()
-                or os.environ.get("WEATHER_LATITUDE", "").strip()))
+    listed=_weather_listed)
 
 
 add("news", "the news",
@@ -120,8 +137,7 @@ add("news", "the news",
     "Say play the BBC news for the BBC's Global News Podcast, or play all the news for both, one after the other. "
     "While it plays, say next, pause, resume, or stop. Ask what's playing to hear how recent it is.",
     aliases=("news", "headlines", "npr", "bbc", "news bulletin", "news podcast"),
-    listed=bool(os.environ.get("NEWS_FEEDS", "x").strip())
-    and os.environ.get("PLAYER_ENABLED", "0").lower() in {"1", "true", "yes"})
+    listed=_news_listed)
 
 
 def _questions():
@@ -139,8 +155,9 @@ add("questions", "asking questions", _questions,
 
 
 def overview():
-    titles = [title for key, (title, _detail) in _TOPICS.items() if key not in _HIDDEN]
-    listed = ", ".join(titles[:-1]) + f", and {titles[-1]}" if len(titles) > 1 else titles[0]
+    titles = [title for key, (title, _detail) in _TOPICS.items()
+              if key not in _HIDDEN and _LISTED.get(key, lambda: True)()]
+    listed = speech.join_list(titles, serial=True)
     voice = skill_voice()
     return ("Say Hey Google, then a question or a command. "
             + (f"Questions go to the assistant, in my normal voice. "
@@ -168,7 +185,7 @@ _TOPIC = (r"help (?:me )?(?:with|on|about|for) (?P<t1>.+)"
           r"|what can i say (?:about|for|to) (?P<t5>.+)")
 
 
-@skills.skill("help", f"(?:{_GENERAL})|(?:{_TOPIC})", log=False)
+@skills.skill("help", f"(?:{_GENERAL})|(?:{_TOPIC})", log=False, priority=skills.INFO + 20)
 def _help(match, text):
     named = next((value for key, value in match.groupdict().items() if key.startswith("t") and value),
                  None)

@@ -255,13 +255,23 @@ Test the pipeline without the Nest:
 
 ```sh
 curl -s localhost:8099/health | jq .checks
-curl -s -H 'Expect:' --data-binary @data/jfk.wav 'localhost:8099/transcribe?lang=en'
+curl -s -H 'Expect:' --data-binary @data/jfk.wav 'localhost:8099/transcribe'
 curl -s localhost:8099/process -H 'content-type: application/json' -d '{"input":"What is the capital of France?"}'
-curl -s localhost:8099/answer  -H 'content-type: application/json' -d '{"text":"Tell me a short joke","lang":"en"}'
+curl -s localhost:8099/answer  -H 'content-type: application/json' -d '{"text":"Tell me a short joke"}'
 ```
 
 The `-H 'Expect:'` is not optional for uploads — see
 [Troubleshooting](#troubleshooting).
+
+Other pipeline settings, rarely changed:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `WHISPER_SERVER_TIMEOUT` | 30 | seconds to wait for `nest-stt` before falling back to the whisper-cli binaries |
+| `MAX_BODY` | 33554432 (32 MiB) | largest request body `nest-assistant` and its monitor accept, in bytes |
+| `NATIVE_BITRATE` | `32k` | Opus bitrate of the audio in native replies |
+| `S3_SILENCE` | 0.9 | seconds `nest-s3` waits after the last audio chunk before answering a turn that did not mark its own end |
+| `S3_NO_SPEECH` | 5.0 | seconds of audio without speech after which `nest-s3` ends the turn quietly |
 
 ## Capture the reply template
 
@@ -615,6 +625,12 @@ With `PLAYER_ENABLED=1`, a voice reply's first sentence is the speaker's own
 reply and the rest play over Cast as they are ready. Without it, all sentences
 go into the native reply.
 
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `CAST_TIMEOUT` | 10 | seconds to wait for a speaker to start playing, and the slack added to a clip's length while it plays |
+| `CAST_DISCOVERY_TIMEOUT` | 3 | seconds of mDNS discovery when looking for a speaker by name |
+| `CAST_CONNECT_TIMEOUT` | 3 | seconds to connect to a speaker |
+
 #### Which speaker asked
 
 The Assistant connection reaches `nest-s3` through the proxy's raw TCP tunnel,
@@ -778,6 +794,11 @@ shows `pandora_signed_in`, `music_play`, `music_track` per song,
 `music_interrupted` when an alarm takes over, and `pandora_failed` with the
 reason when Pandora refuses or can't be reached.
 
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `PANDORA_TIMEOUT` | 15 | seconds per request to Pandora and per track download |
+| `PANDORA_API_HOST` | `tuner.pandora.com/services/json/` | the partner API endpoint |
+
 ### Your own music (DLNA)
 
 Music files on a DLNA media server on your LAN play the same way, with the
@@ -794,6 +815,7 @@ Files are found by their **tags** (title, artist, album, track number), not
 their folder names, so tag them. The catalogue is read at start-up and every
 `LIBRARY_REFRESH_HOURS` (6), kept in `data/library.json`, and re-read on
 "refresh my music library" (after you add files).
+Each request to the server waits at most `DLNA_TIMEOUT` (15) seconds.
 
 | Say | Does |
 | --- | --- |
@@ -842,6 +864,7 @@ NEWS_FEEDS=npr=https://feeds.npr.org/500005/podcast.xml,bbc=https://podcasts.fil
 The BBC no longer publishes its two-minute news summary as a podcast; the
 Global News Podcast is its current news feed. Any podcast feed works, so a
 shorter bulletin can replace it.
+Fetching a feed waits at most `NEWS_TIMEOUT` (8) seconds.
 
 ### Time and date
 
@@ -966,7 +989,7 @@ Add your own in a module and name it in `SKILL_MODULES`:
 import json, urllib.request
 from app import skills
 
-@skills.skill("garage", r"is the garage (door )?(open|closed|shut)")
+@skills.skill("garage", r"is the garage (door )?(open|closed|shut)", priority=skills.INFO)
 def garage(match, text):
     with urllib.request.urlopen("http://127.0.0.1:8080/garage", timeout=3) as reply:
         state = json.load(reply)
@@ -976,6 +999,19 @@ def garage(match, text):
 ```sh
 SKILL_MODULES=mystuff.garage
 ```
+
+Skills are tried in order of `priority`, lowest first, and the first one
+whose pattern matches and that does not decline answers; skills with the same
+priority keep the order they were registered in, so import order does not
+matter. `app/skills.py` defines the bands the built-in skills use:
+`CONVERSATION` (100: forget, compact), `ALARMS` (200: timers, reminders,
+stopping an alarm), `FOLLOW_UP` (300: answers to "for how long?"), `INFO`
+(400: time, date, command history, help), `MEDIA` (500: music, news),
+`VOLUME` (600) and `WEATHER` (700). Give your skill the band it belongs with,
+or a band plus a small offset (such as `skills.MEDIA + 15`) to sit between two
+built-in skills; without `priority` it gets `CUSTOM` (800) and is tried after
+all of them. A broad pattern belongs late, behind the narrow ones it would
+swallow. `tests/test_skill_order.py` lists the built-in order.
 
 The handler returns the words to speak, or `None` to decline so the model
 answers after all. A handler that raises is logged as `skill_failed` and the
@@ -1070,7 +1106,7 @@ A skill that needs to speak later, as timers do, uses the Cast path
 
 ### Conversation memory
 
-`app/processor.py` keeps the dialogue so follow-up questions work, which costs
+`app/conversation.py` keeps the dialogue so follow-up questions work, which costs
 prefill on every turn. These settings control it, all usable from `.env`:
 
 | Setting | Default | Meaning |
@@ -1094,6 +1130,12 @@ immediately afterwards; the roughly 2.5 s of speech synthesis usually covers
 it. If a summary fails or is already running, the oldest messages are simply
 dropped, so a voice turn is never blocked by it. Set `HISTORY_SUMMARY=0` for
 plain truncation.
+
+An idle conversation is summarised the same way. If a question arrives before
+the idle watcher has folded it in, the old exchanges are set aside at once and
+summarised in the background; the new question starts straight away with the
+previous summary, and the new summary replaces it when it is ready. If that
+summary fails, the set-aside exchanges go back into the history.
 
 Trimming happens in chunks rather than one message at a time, and that matters
 more than the limit itself. Ollama caches the prompt prefix, so an

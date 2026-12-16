@@ -6,7 +6,9 @@ from unittest.mock import Mock, patch
 
 with tempfile.TemporaryDirectory() as import_dir:
     with patch.dict(os.environ, {"DATA_DIR": import_dir}):
-        from app import processor, skills
+        from app import conversation, llm, processor, skills
+
+from tests.support import isolated_skills
 
 
 class NormalisationTest(unittest.TestCase):
@@ -37,9 +39,7 @@ class NormalisationTest(unittest.TestCase):
 
 class DispatchTest(unittest.TestCase):
     def setUp(self):
-        saved = list(skills._SKILLS)
-        skills.clear()
-        self.addCleanup(lambda: (skills.clear(), skills._SKILLS.extend(saved)))
+        self.enterContext(isolated_skills(empty=True))
 
     def test_matches_whole_utterances_only(self):
         skills.register("stop", r"stop", lambda match, text: "Stopped.")
@@ -83,13 +83,12 @@ class DispatchTest(unittest.TestCase):
 
 class ForgetSkillTest(unittest.TestCase):
     def setUp(self):
-        history = patch.object(processor, "_history", processor.deque())
-        history.start()
-        self.addCleanup(history.stop)
-        summary = patch.object(processor, "_summary", "old notes")
-        summary.start()
-        self.addCleanup(summary.stop)
-        idle = patch.object(processor, "HISTORY_IDLE_SECONDS", 0)  # no idle reset mid-test
+        fresh = patch.object(conversation, "current", conversation.Conversation())
+        fresh.start()
+        self.addCleanup(fresh.stop)
+        self.conv = conversation.current
+        self.conv.summary = "old notes"
+        idle = patch.object(conversation, "HISTORY_IDLE_SECONDS", 0)  # no idle reset mid-test
         idle.start()
         self.addCleanup(idle.stop)
         log = patch.object(skills, "_COMMANDS", skills.deque(maxlen=10))  # a fresh command log
@@ -97,23 +96,23 @@ class ForgetSkillTest(unittest.TestCase):
         self.addCleanup(log.stop)
 
     def test_forget_clears_history_without_calling_the_model(self):
-        processor._history.extend([{"role": "user", "content": "hi"},
+        self.conv.history.extend([{"role": "user", "content": "hi"},
                                    {"role": "assistant", "content": "hello"}])
         with patch.object(processor, "_request_response",
                           side_effect=AssertionError("model was called")):
             for phrase in ("forget this conversation", "start over",
                            "clear your memory", "new conversation"):
-                processor._history.append({"role": "user", "content": "x"})
+                self.conv.history.append({"role": "user", "content": "x"})
                 reply = processor.respond(phrase)
                 self.assertIn("forgotten", reply.lower())
-                self.assertEqual(list(processor._history), [])
-                self.assertEqual(processor._summary, "")
+                self.assertEqual(list(self.conv.history), [])
+                self.assertEqual(self.conv.summary, "")
 
     def test_compact_summarises_instead_of_forgetting(self):
-        processor._history.extend([{"role": "user", "content": f"q{n}"} if n % 2 == 0
+        self.conv.history.extend([{"role": "user", "content": f"q{n}"} if n % 2 == 0
                                    else {"role": "assistant", "content": f"a{n}"} for n in range(12)])
-        with patch.object(processor, "HISTORY_KEEP", 8), \
-                patch.object(processor, "_summarize", return_value="new notes") as write, \
+        with patch.object(conversation, "HISTORY_KEEP", 8), \
+                patch.object(conversation, "_summarize", return_value="new notes") as write, \
                 patch.object(processor, "_request_response",
                              side_effect=AssertionError("model was called")):
             self.assertEqual(processor.respond("Compact the conversation."),
@@ -123,29 +122,29 @@ class ForgetSkillTest(unittest.TestCase):
                 [{"role": "user", "content": "q0"}, {"role": "assistant", "content": "a1"},
                  {"role": "user", "content": "q2"}, {"role": "assistant", "content": "a3"}],
                 "old notes")
-            self.assertEqual(processor._summary, "new notes")
-            self.assertEqual(len(processor._history), 8)
+            self.assertEqual(self.conv.summary, "new notes")
+            self.assertEqual(len(self.conv.history), 8)
             # With no more than HISTORY_KEEP left, everything is folded in.
             self.assertEqual(processor.respond("compact"),
                              "Done. I condensed four exchanges into my summary.")
-            self.assertEqual(list(processor._history), [])
+            self.assertEqual(list(self.conv.history), [])
             self.assertEqual(processor.respond("compact"), "There's nothing to compact yet.")
 
     def test_a_failed_compaction_loses_nothing(self):
-        processor._history.extend([{"role": "user", "content": "hi"},
+        self.conv.history.extend([{"role": "user", "content": "hi"},
                                    {"role": "assistant", "content": "hello"}])
-        with patch.object(processor, "_summarize", side_effect=RuntimeError("down")):
+        with patch.object(conversation, "_summarize", side_effect=RuntimeError("down")):
             self.assertEqual(processor.respond("compact the context"),
                              "I couldn't compact the conversation just now. Nothing was lost.")
-        self.assertEqual((len(processor._history), processor._summary), (2, "old notes"))
+        self.assertEqual((len(self.conv.history), self.conv.summary), (2, "old notes"))
 
     def test_context_size_is_answered_locally(self):
-        processor._history.extend([{"role": "user", "content": "x" * 400},
+        self.conv.history.extend([{"role": "user", "content": "x" * 400},
                                    {"role": "assistant", "content": "y" * 800}] * 3)
         with patch.object(processor, "_request_response",
                           side_effect=AssertionError("model was called")), \
-                patch.object(processor, "_context_window", return_value=8192), \
-                patch.object(processor, "_chars_per_token", 4.0):
+                patch.object(llm, "context_window", return_value=8192), \
+                patch.object(llm, "_chars_per_token", 4.0):
             for phrase in ("How big is the context?", "What's the context length?",
                            "What\u2019s the context length?", "What is the context length?",
                            "How much context is left?", "context size",
@@ -156,29 +155,29 @@ class ForgetSkillTest(unittest.TestCase):
                                   " and three exchanges.", reply)
                     self.assertIn("percent of the eight thousand token window", reply)
                     self.assertIn("compacts after twenty two more exchanges", reply)
-            self.assertEqual(len(processor._history), 6)  # asking does not add to it
+            self.assertEqual(len(self.conv.history), 6)  # asking does not add to it
 
     def test_context_size_without_a_known_window(self):
-        with patch.object(processor, "_context_window", return_value=None), \
-                patch.object(processor, "_summary", ""):
+        with patch.object(llm, "context_window", return_value=None), \
+                patch.object(self.conv, "summary", ""):
             empty = processor.respond("how big is the context")
             self.assertTrue(empty.startswith("The context is empty apart from my instructions, roughly "))
             self.assertTrue(empty.endswith(" tokens."))
-            processor._history.extend([{"role": "user", "content": "hi"},
+            self.conv.history.extend([{"role": "user", "content": "hi"},
                                        {"role": "assistant", "content": "hello"}])
             reply = processor.respond("how big is the context")
         self.assertIn("tokens: my instructions and one exchange.", reply)
         self.assertNotIn("window", reply)
 
     def test_commands_are_logged_but_kept_out_of_the_conversation(self):
+        self.enterContext(isolated_skills())
         skills.register("probe_command", "volume probe", lambda m, t: "Volume fifty percent.")
-        self.addCleanup(lambda: skills._SKILLS.pop())
-        processor._history.clear()
+        self.conv.history.clear()
         with patch.object(processor, "_request_response",
                           side_effect=AssertionError("model was called")), \
-                patch.object(processor, "_context_window", return_value=None):
+                patch.object(llm, "context_window", return_value=None):
             processor.respond("Volume probe.", speaker="192.0.2.10")
-            self.assertEqual(list(processor._history), [])
+            self.assertEqual(list(self.conv.history), [])
             (entry,) = skills.recent_commands()
             self.assertEqual((entry["skill"], entry["heard"], entry["reply"], entry["speaker"]),
                              ("probe_command", "Volume probe.", "Volume fifty percent.", "192.0.2.10"))
@@ -189,23 +188,23 @@ class ForgetSkillTest(unittest.TestCase):
         self.assertIn("you've run one command in the last hour", reply)
 
     def test_recorded_commands_count_toward_the_history_limit(self):
-        skills._SKILLS.insert(0, ("probe_command", __import__("re").compile("volume probe"),
-                                  lambda m, t: "Done.", True))
-        self.addCleanup(lambda: skills._SKILLS.pop(0))
-        processor._history.clear()
-        with patch.object(processor, "HISTORY_LIMIT", 4), patch.object(processor, "HISTORY_KEEP", 2), \
-                patch.object(processor, "_spawn", lambda target, args: target(*args)), \
-                patch.object(processor, "_summarize", return_value="earlier commands"):
+        self.enterContext(isolated_skills())
+        skills.register("probe_command", "volume probe", lambda m, t: "Done.",
+                        priority=skills.CONVERSATION - 1, record=True)
+        self.conv.history.clear()
+        with patch.object(conversation, "HISTORY_LIMIT", 4), patch.object(conversation, "HISTORY_KEEP", 2), \
+                patch.object(conversation, "_spawn", lambda target, args: target(*args)), \
+                patch.object(conversation, "_summarize", return_value="earlier commands"):
             for _ in range(3):
                 processor.respond("volume probe")
-        self.assertEqual(len(processor._history), 2)
-        self.assertEqual(processor._summary, "earlier commands")
+        self.assertEqual(len(self.conv.history), 2)
+        self.assertEqual(self.conv.summary, "earlier commands")
 
     def test_the_model_is_told_it_cannot_act(self):
         self.assertIn("Never claim to have set a timer", processor.SYSTEM_PROMPT)
 
     def test_reading_the_stored_summary(self):
-        processor._history.extend([{"role": "user", "content": "hi"},
+        self.conv.history.extend([{"role": "user", "content": "hi"},
                                    {"role": "assistant", "content": "hello"}])
         with patch.object(processor, "_request_response",
                           side_effect=AssertionError("model was called")):
@@ -215,31 +214,31 @@ class ForgetSkillTest(unittest.TestCase):
                     self.assertEqual(processor.respond(phrase),
                                      "Here is my summary of our earlier conversation. old notes "
                                      "Since then we've had one exchange.")
-            processor._summary = ""
+            self.conv.summary = ""
             self.assertIn("no summary yet", processor.respond("what do you remember"))
-            processor._history.clear()
+            self.conv.history.clear()
             self.assertEqual(processor.respond("what do you remember"),
                              "I don't remember anything yet. The context is empty.")
 
     def test_summarize_now_does_not_change_what_is_remembered(self):
-        processor._history.extend([{"role": "user", "content": "hi"},
+        self.conv.history.extend([{"role": "user", "content": "hi"},
                                    {"role": "assistant", "content": "hello"}])
-        with patch.object(processor, "_summarize", return_value="We said hello.") as write, \
+        with patch.object(conversation, "_summarize", return_value="We said hello.") as write, \
                 patch.object(processor, "_request_response",
                              side_effect=AssertionError("model was called")):
             self.assertEqual(processor.respond("Summarize our conversation so far."), "We said hello.")
-            write.assert_called_once_with(list(processor._history), "old notes")
+            write.assert_called_once_with(list(self.conv.history), "old notes")
             write.side_effect = RuntimeError("down")
             self.assertEqual(processor.respond("summarize the context"),
                              "I couldn't write a summary just now.")
-        self.assertEqual((len(processor._history), processor._summary), (2, "old notes"))
+        self.assertEqual((len(self.conv.history), self.conv.summary), (2, "old notes"))
 
     def test_reported_usage_calibrates_the_token_estimate(self):
-        with patch.object(processor, "_chars_per_token", None):
-            processor._measure({"usage": {"prompt_tokens": 500}}, 1500)
-            self.assertEqual(processor._chars_per_token, 3.0)
-            processor._measure({}, 1500)  # no usage: keep the last calibration
-            self.assertEqual(processor._chars_per_token, 3.0)
+        with patch.object(llm, "_chars_per_token", None):
+            llm.measure({"usage": {"prompt_tokens": 500}}, 1500)
+            self.assertEqual(llm._chars_per_token, 3.0)
+            llm.measure({}, 1500)  # no usage: keep the last calibration
+            self.assertEqual(llm._chars_per_token, 3.0)
 
     def test_context_window_from_ollama(self):
         reply = Mock()
@@ -249,12 +248,12 @@ class ForgetSkillTest(unittest.TestCase):
             {"name": "other:1b", "context_length": 2048},
             {"name": "gemma4:e4b", "context_length": 8192}]}).encode()
         env = {"LLM_BASE_URL": "http://127.0.0.1:11434/v1", "LLM_MODEL": "gemma4:e4b"}
-        with patch.dict(os.environ, env), patch.object(processor, "urlopen", return_value=reply) as get:
+        with patch.dict(os.environ, env), patch.object(llm, "urlopen", return_value=reply) as get:
             os.environ.pop("LLM_CONTEXT_WINDOW", None)
-            self.assertEqual(processor._context_window(), 8192)
+            self.assertEqual(llm.context_window(), 8192)
         get.assert_called_once_with("http://127.0.0.1:11434/api/ps", timeout=1)
         with patch.dict(os.environ, {**env, "LLM_CONTEXT_WINDOW": "32768"}):
-            self.assertEqual(processor._context_window(), 32768)
+            self.assertEqual(llm.context_window(), 32768)
 
     def test_ordinary_questions_still_reach_the_model(self):
         with patch.object(processor, "_request_response", return_value="Paris.") as model:

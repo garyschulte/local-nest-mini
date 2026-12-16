@@ -9,6 +9,7 @@ import select
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -184,16 +185,36 @@ fi
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("-m pip install -r requirements.txt", calls.read_text())
 
+    @staticmethod
+    def wait_for_exec(pid, program, timeout=3):
+        """Until the forked child runs program. Between fork and exec the child
+        still has the supervisor's `trap 'exit 0' INT TERM`, which only marks the
+        signal pending, and exec then drops it: a SIGTERM sent that early (by the
+        test, or by cleanup() right after a fast stop signal) is lost, and
+        `wait -n` or cleanup's `wait "$pid"` blocks for the whole `sleep 300`."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            name = subprocess.run(['ps', '-o', 'comm=', '-p', str(pid)], text=True,
+                                  capture_output=True).stdout.strip()
+            if Path(name).name == program:
+                return
+            time.sleep(.02)
+        raise AssertionError(f'fixture child {pid} never started {program}')
+
     def supervise_fixture(self, child_command, stop_signal=None, stop_child=False):
         # Exercise the actual supervisor/cleanup blocks with private fixture
         # processes. Never launch the real proxy, models or network helper.
+        # Fixture children get /dev/null for output so that none of them can hold
+        # the pipes open and stall communicate().
+        # service-run.sh removes the marker before starting; each run must create it.
+        (self.repo / 'network-helper.stop').unlink(missing_ok=True)
         source = (self.repo / 'host/service-run.sh').read_text()
         start = source.index('assistant_pid=""')
         end = source.index('if [[ "$ASSISTANT_ENABLED" == 1 ]]; then', start)
         wait = source[source.index('pids=("$proxy_pid"'):]
         script = ('set -euo pipefail\n' + source[start:end]
-                  + 'sleep 300 &\nproxy_pid=$!\n' + child_command
-                  + '\nhelper_pid=$!\nprintf "READY %s\\n" "$helper_pid"\n' + wait)
+                  + 'sleep 300 >/dev/null 2>&1 &\nproxy_pid=$!\n' + child_command
+                  + '\nhelper_pid=$!\nprintf "READY %s %s\\n" "$proxy_pid" "$helper_pid"\n' + wait)
         proc = subprocess.Popen(['bash', '-c', script], cwd=self.repo, text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 start_new_session=True)
@@ -202,8 +223,13 @@ fi
             self.assertTrue(readable, 'fixture did not become ready')
             ready = proc.stdout.readline().strip()
             self.assertTrue(ready.startswith('READY '), ready)
+            proxy, helper = (int(pid) for pid in ready.split()[1:])
+            if stop_child or stop_signal:
+                # Signal only fully started children (see wait_for_exec).
+                self.wait_for_exec(proxy, 'sleep')
+                self.wait_for_exec(helper, 'sleep')
             if stop_child:
-                os.kill(int(ready.split()[1]), signal.SIGTERM)
+                os.kill(helper, signal.SIGTERM)
             elif stop_signal:
                 proc.send_signal(stop_signal)
             output, error = proc.communicate(timeout=5)
@@ -221,17 +247,18 @@ fi
     def test_supervisor_stop_signals_exit_cleanly(self):
         for sig in (signal.SIGTERM, signal.SIGINT):
             with self.subTest(signal=sig):
-                code, output, error = self.supervise_fixture('sleep 300 &', stop_signal=sig)
+                code, output, error = self.supervise_fixture('sleep 300 >/dev/null 2>&1 &',
+                                                        stop_signal=sig)
                 self.assertEqual(code, 0, error)
                 self.assertNotIn('a service child exited', error)
 
     def test_supervisor_preserves_unexpected_child_failure(self):
-        code, output, error = self.supervise_fixture("bash -c 'sleep .1; exit 7' &")
+        code, output, error = self.supervise_fixture("bash -c 'sleep .1; exit 7' >/dev/null 2>&1 &")
         self.assertEqual(code, 7, error)
         self.assertIn('a service child exited with status 7', error)
 
     def test_supervisor_does_not_mask_a_child_only_sigterm(self):
-        code, output, error = self.supervise_fixture('sleep 300 &', stop_child=True)
+        code, output, error = self.supervise_fixture('sleep 300 >/dev/null 2>&1 &', stop_child=True)
         self.assertEqual(code, 143, error)
         self.assertIn('a service child exited with status 143', error)
 

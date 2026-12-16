@@ -15,18 +15,19 @@ from __future__ import annotations
 
 import array
 import math
-import os
 import subprocess
+
+from .config import env_float
 
 RATE = 16000
 FRAME = RATE // 10  # 100 ms
 
-SILENCE = float(os.environ.get("S3_ENDPOINT_SILENCE", "1.8"))
-NO_SPEECH = float(os.environ.get("S3_NO_SPEECH", "5.0"))
-MAX_UTTERANCE = float(os.environ.get("S3_MAX_UTTERANCE", "12.0"))
-MARGIN_DB = float(os.environ.get("S3_SPEECH_MARGIN_DB", "12.0"))
+SILENCE = env_float("S3_ENDPOINT_SILENCE", 1.8)
+NO_SPEECH = env_float("S3_NO_SPEECH", 5.0)
+MAX_UTTERANCE = env_float("S3_MAX_UTTERANCE", 12.0)
+MARGIN_DB = env_float("S3_SPEECH_MARGIN_DB", 12.0)
 # Sound this far below the speaker's loudest is background, not speech; 0 disables.
-BELOW_PEAK_DB = float(os.environ.get("S3_SPEECH_BELOW_PEAK_DB", "18.0"))
+BELOW_PEAK_DB = env_float("S3_SPEECH_BELOW_PEAK_DB", 18.0)
 MIN_SPEECH = 0.2
 MIN_AUDIO = 0.5
 

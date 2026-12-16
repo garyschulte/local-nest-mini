@@ -10,7 +10,8 @@ Register from any module:
 
     from app import skills
 
-    @skills.skill("weather", r"(what's|what is) the weather( like)?( today)?")
+    @skills.skill("weather", r"(what's|what is) the weather( like)?( today)?",
+                  priority=skills.WEATHER)
     def weather(match, text):
         return "It is sixteen degrees and cloudy."
 
@@ -20,6 +21,11 @@ record=True to add an exchange to it). Instead, each one is kept for a while
 in a separate in-memory command log, which "what were my last commands"
 reads. Pass log=False for questions that do nothing, such as "what time is
 it", so the log holds only what was actually done.
+
+Skills are tried in order of priority, lowest first; skills with the same
+priority keep the order they were registered in. Import order does not
+matter. Use one of the bands below, or a band plus a small offset when a skill
+must sit between two others of the same band.
 
 Modules named in SKILL_MODULES (comma separated) are imported at start-up, so
 skills can live outside this package.
@@ -31,17 +37,33 @@ timers and alarms. That goes out over Cast, so it needs PLAYER_ENABLED=1.
 from collections import OrderedDict, deque
 import contextvars
 import importlib
-import json
-import os
 import re
 import time
 import unicodedata
 
-_SKILLS = []
+from .config import env_float, env_int, env_str
+from .log import event, failure
+
+# Priority bands, lowest tried first. Every utterance goes down this list and
+# the first skill whose pattern matches in full and that does not decline
+# (return None) answers it, so a broad pattern must come after the narrow ones
+# it would otherwise swallow.
+CONVERSATION = 100  # the conversation itself: forget, compact, context size, memory, summarise
+ALARMS = 200        # timers and reminders; stopping a ringing alarm (before media "stop")
+FOLLOW_UP = 300     # bare answers to a question a skill just asked ("for five minutes");
+                    # these match anything and decline unless that question is pending
+INFO = 400          # instant local answers: time and date, command history, help
+MEDIA = 500         # music and news
+VOLUME = 600        # speaker volume; "volume_set" accepts any words before "volume"
+WEATHER = 700       # weather, which needs a network lookup
+CUSTOM = 800        # the default: skills from SKILL_MODULES that do not choose a band
+
+_SKILLS = []  # (name, pattern, handler, record), in the order they are tried
+_PRIORITY = {}  # skill name -> priority
 _UNLOGGED = set()  # skill names left out of the command log
 # Recently executed commands, newest last. In memory only: lost on restart.
-COMMAND_LOG_SIZE = int(os.environ.get("COMMAND_LOG_SIZE", "100"))
-COMMAND_LOG_SECONDS = float(os.environ.get("COMMAND_LOG_HOURS", "24")) * 3600
+COMMAND_LOG_SIZE = env_int("COMMAND_LOG_SIZE", 100)
+COMMAND_LOG_SECONDS = env_float("COMMAND_LOG_HOURS", 24.0) * 3600
 _COMMANDS = deque(maxlen=max(1, COMMAND_LOG_SIZE))
 _ANNOUNCER = None
 _SPEAKER = contextvars.ContextVar("speaker", default=None)
@@ -52,11 +74,8 @@ _SKILL_TASKS_KEPT = 256
 # tell by ear which one answered: the same voice (SKILL_VOICE, default Alba,
 # the model's) shifted by SKILL_PITCH semitones. Positive is higher, negative lower; 0 is off.
 # Case is kept: Piper voice files are named like en_US-lessac-medium.
-VOICE = os.environ.get("SKILL_VOICE", "alba").strip()
-try:
-    PITCH = float(os.environ.get("SKILL_PITCH", "3"))
-except ValueError:
-    PITCH = 3.0
+VOICE = env_str("SKILL_VOICE", "alba")
+PITCH = env_float("SKILL_PITCH", 3.0)
 
 
 def mark_skill_turn(task_id) -> None:
@@ -77,15 +96,20 @@ def pitch_for(task_id) -> float:
     return PITCH if is_skill_turn(task_id) else 0.0
 
 
+def own_voice() -> bool:
+    """Whether skill replies use a voice of their own: SKILL_VOICE set and not "alba"."""
+    return bool(VOICE) and VOICE.lower() != "alba"
+
+
 def voice_for(task_id):
     """The TTS voice for a task: VOICE for skill replies, else None (the default)."""
-    if VOICE and VOICE.lower() != "alba" and task_id and task_id in _SKILL_TASKS:
+    if own_voice() and task_id and task_id in _SKILL_TASKS:
         return VOICE
     return None
 
 
 def log_failure(name, exc) -> None:
-    print(json.dumps({"kind": "skill_failed", "skill": name, "error": str(exc)[-500:]}), flush=True)
+    failure("skill_failed", exc, skill=name)
 
 
 def current_speaker():
@@ -103,11 +127,11 @@ def set_announcer(function) -> None:
     _ANNOUNCER = function
 
 
-def announce(text, *, speaker=None, lang="en"):
+def announce(text, *, speaker=None):
     """Speak on a speaker without being asked. Raises if Cast is unavailable."""
     if _ANNOUNCER is None:
         raise RuntimeError("no announcer installed; Cast playback is not set up")
-    return _ANNOUNCER(text, lang, speaker)
+    return _ANNOUNCER(text, speaker)
 
 
 def normalize(text: str) -> str:
@@ -129,25 +153,29 @@ def normalize(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def register(name, pattern, handler, *, record=False, log=True, before=()) -> None:
-    """Claim utterances fully matching pattern. Earlier registrations win;
-    before names skills this one must be tried ahead of, whatever the import
-    order (a skill not registered yet will come later anyway)."""
+def register(name, pattern, handler, *, priority=CUSTOM, record=False, log=True) -> None:
+    """Claim utterances fully matching pattern. Lower priorities are tried
+    first; among equal priorities, earlier registrations win."""
     entry = (name, re.compile(pattern), handler, record)
-    ahead = [index for index, (other, *_rest) in enumerate(_SKILLS) if other in set(before)]
-    if ahead:
-        _SKILLS.insert(min(ahead), entry)
-    else:
-        _SKILLS.append(entry)
+    _PRIORITY[name] = priority
+    # After every skill of the same or a lower priority: stable, whatever the import order.
+    index = next((index for index, (other, *_rest) in enumerate(_SKILLS)
+                  if _PRIORITY.get(other, CUSTOM) > priority), len(_SKILLS))
+    _SKILLS.insert(index, entry)
     if not log:
         _UNLOGGED.add(name)
 
 
-def skill(name, pattern, *, record=False, log=True, before=()):
+def skill(name, pattern, *, priority=CUSTOM, record=False, log=True):
     def decorate(handler):
-        register(name, pattern, handler, record=record, log=log, before=before)
+        register(name, pattern, handler, priority=priority, record=record, log=log)
         return handler
     return decorate
+
+
+def priority_of(name):
+    """The priority a skill was registered with."""
+    return _PRIORITY.get(name, CUSTOM)
 
 
 def log_command(name, heard, reply, speaker=None, at=None) -> None:
@@ -204,23 +232,22 @@ def _dispatch(text: str):
             continue
         if reply is None:
             continue  # The skill declined; let the model answer.
-        print(json.dumps({"kind": "skill_handled", "skill": name}), flush=True)
+        event("skill_handled", skill=name)
         if name not in _UNLOGGED:
             log_command(name, text.strip(), str(reply), current_speaker())
         return name, str(reply), record
     # What the model was asked instead, as the skills saw it: for tuning patterns.
-    print(json.dumps({"kind": "skill_none", "text": spoken[:200]}), flush=True)
+    event("skill_none", text=spoken[:200])
     return None
 
 
 def load_modules(names_text=None) -> None:
     for module in (names_text if names_text is not None
-                   else os.environ.get("SKILL_MODULES", "")).split(","):
+                   else env_str("SKILL_MODULES")).split(","):
         module = module.strip()
         if not module:
             continue
         try:
             importlib.import_module(module)
         except Exception as exc:
-            print(json.dumps({"kind": "skill_module_failed", "module": module,
-                              "error": str(exc)[-500:]}), flush=True)
+            failure("skill_module_failed", exc, module=module)

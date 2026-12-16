@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
+from .config import data_dir
 from .control import CONTROL
 
 PAGE = (Path(__file__).with_name("monitor.html")).read_bytes()
@@ -56,7 +57,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
     # (processor.compact_conversation) and .reset() (processor.reset_history).
     context = None
     max_body = 32 * 1024 * 1024
-    log_path = Path("data/logs/proxy-events.jsonl")
+    log_path = data_dir() / "logs" / "proxy-events.jsonl"  # start_monitor() passes the real one
 
     def _send(self, code: int, body: bytes, content_type: str) -> None:
         self.send_response(code)

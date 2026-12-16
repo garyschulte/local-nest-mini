@@ -12,20 +12,19 @@
 0 turns a rule off.
 """
 
-import json
 import os
 from pathlib import Path
 import threading
 import time
 
+from .config import env_float
+from .log import event
+
 INTERVAL = 600
 
 
 def _number(name, default):
-    try:
-        return max(0.0, float(os.environ.get(name, default)))
-    except ValueError:
-        return float(default)
+    return env_float(name, float(default), low=0.0)
 
 
 def _remove_older(paths, cutoff, keep=lambda path: False):
@@ -77,7 +76,7 @@ def start(data_dir: Path, tts_dir: Path, history=None, interval=INTERVAL):
         while True:
             done = sweep(Path(data_dir), Path(tts_dir), history)
             if any(done.values()):
-                print(json.dumps({"kind": "housekeeping", **done}), flush=True)
+                event("housekeeping", **done)
             time.sleep(interval)
 
     thread = threading.Thread(target=run, name="housekeeping", daemon=True)

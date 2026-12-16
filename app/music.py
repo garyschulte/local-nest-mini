@@ -45,7 +45,6 @@ from collections import deque
 import difflib
 import functools
 import json
-import os
 from pathlib import Path
 import re
 import shutil
@@ -55,27 +54,29 @@ import time
 import urllib.request
 import uuid
 
-from . import player, skills
+from .config import env_float, env_str
+from . import player, skills, speech
+from .log import event, failure
 from .library import LIBRARY
 
-USER = os.environ.get("PANDORA_USER", "").strip()
-PASSWORD = os.environ.get("PANDORA_PASSWORD", "")
+USER = env_str("PANDORA_USER")
+PASSWORD = env_str("PANDORA_PASSWORD")
 # Published partner credentials (https://6xq.net/pandora-apidoc/json/partners/).
 PARTNER = {
-    "PARTNER_USER": os.environ.get("PANDORA_PARTNER_USER", "android"),
-    "PARTNER_PASSWORD": os.environ.get("PANDORA_PARTNER_PASSWORD", "AC7IBG09A3DTSYM4R41UJWL07VLN8JI7"),
-    "DEVICE": os.environ.get("PANDORA_DEVICE", "android-generic"),
-    "DECRYPTION_KEY": os.environ.get("PANDORA_DECRYPTION_KEY", "R=U!LH$O2B#"),
-    "ENCRYPTION_KEY": os.environ.get("PANDORA_ENCRYPTION_KEY", "6#26FRL$ZWD"),
-    "API_HOST": os.environ.get("PANDORA_API_HOST", "tuner.pandora.com/services/json/"),
+    "PARTNER_USER": env_str("PANDORA_PARTNER_USER", "android"),
+    "PARTNER_PASSWORD": env_str("PANDORA_PARTNER_PASSWORD", "AC7IBG09A3DTSYM4R41UJWL07VLN8JI7"),
+    "DEVICE": env_str("PANDORA_DEVICE", "android-generic"),
+    "DECRYPTION_KEY": env_str("PANDORA_DECRYPTION_KEY", "R=U!LH$O2B#"),
+    "ENCRYPTION_KEY": env_str("PANDORA_ENCRYPTION_KEY", "6#26FRL$ZWD"),
+    "API_HOST": env_str("PANDORA_API_HOST", "tuner.pandora.com/services/json/"),
 }
 # "mp3" asks for Pandora's 128 kbit/s MP3, which needs a paid subscription.
-AUDIO = os.environ.get("PANDORA_AUDIO", "default").strip().lower()
-NETWORK_TIMEOUT = float(os.environ.get("PANDORA_TIMEOUT", "15"))
+AUDIO = env_str("PANDORA_AUDIO", "default").lower()
+NETWORK_TIMEOUT = env_float("PANDORA_TIMEOUT", 15.0)
 # After a reply has been spoken, wait this long before the music comes back.
-RESUME_GUARD = float(os.environ.get("MUSIC_RESUME_GUARD", "0.7"))
+RESUME_GUARD = env_float("MUSIC_RESUME_GUARD", 0.7)
 # A wake word with no reply (or a lost one) holds the music at most this long.
-HOLD_SECONDS = float(os.environ.get("MUSIC_HOLD_SECONDS", "60"))
+HOLD_SECONDS = env_float("MUSIC_HOLD_SECONDS", 60.0)
 STATION_CACHE_SECONDS = 600
 # Tracks to queue ahead: Pandora returns a few per request.
 QUEUE_LOW = 1
@@ -83,21 +84,13 @@ MAX_FAILURES = 3
 CONTENT_TYPES = {".m4a": "audio/mp4", ".mp3": "audio/mpeg"}
 
 
-def log(kind, **fields):
-    print(json.dumps({"kind": kind, **fields}), flush=True)
+def has_account():
+    """Whether a Pandora account is named (PANDORA_USER)."""
+    return bool(USER)
 
 
 def configured():
     return bool(USER and PASSWORD) and player.ENABLED
-
-
-def _say_count(number, noun):
-    from .timers import _words
-    return f"{_words(number)} {noun}{'' if number == 1 else 's'}"
-
-
-def _list(items):
-    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
 
 
 # --- Tracks -------------------------------------------------------------------
@@ -138,7 +131,7 @@ class Track:
                     self.item.prepare_playback()  # Registers the ad with Pandora.
                 return True
             except Exception as exc:
-                log("music_track_failed", track=self.describe(), error=str(exc)[-300:])
+                failure("music_track_failed", exc, limit=300, track=self.describe())
                 self.discard_locked()
                 return False
 
@@ -217,7 +210,7 @@ class Pandora:
         with self._lock:
             if self._client is None:
                 self._client = self._factory()
-                log("pandora_signed_in")
+                event("pandora_signed_in")
             return action(self._client)
 
     def stations(self, *, fresh=False):
@@ -489,7 +482,7 @@ class Session:
                     errors = 0
                 except Exception as exc:
                     errors += 1
-                    log("music_error", speaker=self.speaker or "default", error=str(exc)[-300:])
+                    failure("music_error", exc, limit=300, speaker=self.speaker or "default")
                     if errors >= 10:
                         return
                     time.sleep(1)
@@ -497,7 +490,7 @@ class Session:
                 self.wakeup.clear()
         finally:
             if self.failures >= MAX_FAILURES:
-                log("music_gave_up", speaker=self.speaker or "default", station=self.station.name)
+                event("music_gave_up", speaker=self.speaker or "default", station=self.station.name)
             self._halt()
             self.service.ended(self)
 
@@ -524,7 +517,7 @@ class Session:
                 return True  # Just loaded; the speaker hasn't reported it yet.
             busy = status.get("content_id") and status.get("state") in {"PLAYING", "BUFFERING", "PAUSED"}
             if busy and self.loaded:
-                log("music_interrupted", speaker=self.speaker or "default")
+                event("music_interrupted", speaker=self.speaker or "default")
             self.loaded = False
             if sound and not busy:
                 self.cast.media_load(self.current.url, self.current.content_type,
@@ -563,11 +556,11 @@ class Session:
                         self.desired = "paused"
                         self.paused_on_speaker_at = now
                     self.commanded = ("pause", now)  # It is paused; resuming means play.
-                    log("music_paused_on_speaker", speaker=self.speaker or "default")
+                    event("music_paused_on_speaker", speaker=self.speaker or "default")
         elif state == "IDLE":
             reason = status.get("idle_reason")
             if reason == "ERROR":
-                log("music_playback_error", track=self.current.describe())
+                event("music_playback_error", track=self.current.describe())
                 if not self.current.transcoded and self.current.prepare(mp3=True):
                     self.loaded = False  # Retry it once as MP3.
                     return True
@@ -602,12 +595,12 @@ class Session:
                 if getattr(self.station, "is_library", False) or getattr(self.station, "finite", False):
                     with self.lock:  # The album, list or news has ended.
                         self.desired = "stopped"
-                    log("music_finished", speaker=self.speaker or "default", source=self.station.name)
+                    event("music_finished", speaker=self.speaker or "default", source=self.station.name)
                     return
                 break
             if track.prepare():
                 self.current = track
-                log("music_track", speaker=self.speaker or "default", station=self.station.name,
+                event("music_track", speaker=self.speaker or "default", station=self.station.name,
                     track=track.describe())
                 threading.Thread(target=self._prefetch, name="music-prefetch", daemon=True).start()
                 return
@@ -637,7 +630,7 @@ class Session:
             if upcoming is not None:
                 upcoming.prepare()
         except Exception as exc:
-            log("music_prefetch_failed", error=str(exc)[-300:])
+            failure("music_prefetch_failed", exc, limit=300)
 
     def _halt(self):
         try:
@@ -724,14 +717,14 @@ class Music:
         else:
             session.play_station(station)
         self._remember(speaker, station)
-        log("music_play", speaker=speaker or "default", station=station.name)
+        event("music_play", speaker=speaker or "default", station=station.name)
         return session
 
     def ended(self, session):
         with self.lock:
             if self.sessions.get(session.cast) is session:
                 del self.sessions[session.cast]
-        log("music_ended", speaker=session.speaker or "default")
+        event("music_ended", speaker=session.speaker or "default")
 
     def last_station(self, speaker):
         token = self.last.get(speaker or "default")
@@ -860,7 +853,7 @@ def _speaker():
 
 
 def _pandora_failed(exc):
-    log("pandora_failed", error=f"{type(exc).__name__}: {exc}"[-300:])
+    event("pandora_failed", error=f"{type(exc).__name__}: {exc}"[-300:])
     name = type(exc).__name__
     if "Login" in name:
         return "Pandora didn't accept the login. Check the username and password in the settings."
@@ -877,7 +870,8 @@ def _start(station):
 @skills.skill("music_stop",
               r"(?:stop|end|turn off|shut off|kill|cancel)(?: the| my)? "
               r"(?:music|pandora|radio|song|playback|stream)"
-              r"|stop playing(?: music| pandora| the music)?")
+              r"|stop playing(?: music| pandora| the music)?",
+              priority=skills.MEDIA)
 def _stop(match, text):
     session = MUSIC.session(_speaker())
     if session is None:
@@ -886,9 +880,11 @@ def _stop(match, text):
     return "Okay."
 
 
+# In the alarms band, ahead of timer_stop: a bare "stop" is the music's unless
+# an alarm is ringing, in which case this declines and timer_stop has it.
 @skills.skill("music_stop_plain",
               r"stop|stop it|stop that|turn it off|shut up|be quiet|quiet|enough|that's enough",
-              before=("timer_stop", "timer_duration_answer"))
+              priority=skills.ALARMS + 10)
 def _stop_plain(match, text):
     """Plain "stop" means the music, unless an alarm is ringing or just was."""
     from .timers import TIMERS
@@ -900,7 +896,8 @@ def _stop_plain(match, text):
 
 
 @skills.skill("music_pause",
-              r"pause(?: the| my)?(?: music| song| pandora| radio| it| this| playback)?")
+              r"pause(?: the| my)?(?: music| song| pandora| radio| it| this| playback)?",
+              priority=skills.MEDIA)
 def _pause(match, text):
     session = MUSIC.session(_speaker())
     if session is None:
@@ -912,7 +909,8 @@ def _pause(match, text):
 @skills.skill("music_resume",
               r"(?:resume|unpause|continue|keep playing|play again|start again)"
               r"(?: the| my)?(?: music| song| pandora| radio| playing| playback)?"
-              r"|(?:play|start)(?: the)? music again")
+              r"|(?:play|start)(?: the)? music again",
+              priority=skills.MEDIA + 20)
 def _resume(match, text):
     session = MUSIC.session(_speaker())
     if session is not None:
@@ -931,7 +929,8 @@ def _resume(match, text):
 
 @skills.skill("music_next",
               r"(?:next|skip)(?: this| the| that)?(?: song| track| one| it)?"
-              r"|(?:play )?(?:the )?next (?:song|track)|skip ahead")
+              r"|(?:play )?(?:the )?next (?:song|track)|skip ahead",
+              priority=skills.MEDIA + 20)
 def _next(match, text):
     session = MUSIC.session(_speaker())
     if session is None:
@@ -961,7 +960,8 @@ def _feedback(positive):
 
 @skills.skill("music_like",
               r"thumbs up|(?:i )?(?:like|love) (?:this|that|it)(?: song| track)?"
-              r"|(?:give )?(?:this|that|it)(?: song| track)? (?:a )?thumbs up")
+              r"|(?:give )?(?:this|that|it)(?: song| track)? (?:a )?thumbs up",
+              priority=skills.MEDIA + 20)
 def _like(match, text):
     return _feedback(True)
 
@@ -969,7 +969,8 @@ def _like(match, text):
 @skills.skill("music_dislike",
               r"thumbs down|(?:i )?(?:don't|do not|hate|dislike)(?: like)? (?:this|that|it)(?: song| track)?"
               r"|(?:give )?(?:this|that|it)(?: song| track)? (?:a )?thumbs down"
-              r"|(?:don't|never) play (?:this|that)(?: song)? again")
+              r"|(?:don't|never) play (?:this|that)(?: song)? again",
+              priority=skills.MEDIA + 20)
 def _dislike(match, text):
     return _feedback(False)
 
@@ -987,7 +988,8 @@ _NOW = r"(?: (?:now|right now|currently|at the moment|on))?"
               r"|what am i listening to" + _NOW
               + r"|what station is (?:this|playing)" + _NOW
               + r"|what are you playing" + _NOW
-              + r"|name (?:this|that) (?:song|tune)", log=False)
+              + r"|name (?:this|that) (?:song|tune)", log=False,
+              priority=skills.MEDIA + 20)
 def _query(match, text):
     session = MUSIC.session(_speaker())
     if session is not None:
@@ -1002,7 +1004,8 @@ def _query(match, text):
 @skills.skill("music_stations",
               r"(?:list|read|tell me|name)(?: me)?(?: my| the| all)?(?: my)?(?: pandora)? stations"
               r"|what(?: pandora)? stations (?:do i have|are there|can i play|have i got)"
-              r"|what are my(?: pandora)? stations", log=False)
+              r"|what are my(?: pandora)? stations", log=False,
+              priority=skills.MEDIA + 20)
 def _stations(match, text):
     if not configured():
         return NOT_SET_UP
@@ -1015,14 +1018,15 @@ def _stations(match, text):
     names = [station.name for station in stations]
     spoken = names[:15]
     rest = len(names) - len(spoken)
-    reply = f"You have {_say_count(len(names), 'station')}: {_list(spoken)}."
-    return reply + (f" And {_say_count(rest, 'more')}." if rest else "")
+    reply = f"You have {speech.count(len(names), 'station')}: {speech.join_list(spoken)}."
+    return reply + (f" And {speech.count(rest, 'more')}." if rest else "")
 
 
 @skills.skill("library_shuffle",
               r"(?:play|shuffle|put on)(?: all)?(?: of)? my (?:music|songs|library|music library"
               r"|own music|collection)"
-              r"|(?:play|shuffle|put on)(?: some)? (?:music|songs) from (?:my |the )?(?:music )?library")
+              r"|(?:play|shuffle|put on)(?: some)? (?:music|songs) from (?:my |the )?(?:music )?library",
+              priority=skills.MEDIA + 20)
 def _library_shuffle(match, text):
     explicit = "library" in skills.normalize(text) or "collection" in skills.normalize(text)
     if not library_ready():
@@ -1036,34 +1040,37 @@ def _library_shuffle(match, text):
 
 @skills.skill("library_refresh",
               r"(?:refresh|update|rescan|re scan|reload|scan)(?: my| the)?(?: music)? library"
-              r"|(?:refresh|update|rescan|reload) my music")
+              r"|(?:refresh|update|rescan|reload) my music",
+              priority=skills.MEDIA + 20)
 def _library_refresh(match, text):
     if not LIBRARY.configured():
         return NO_LIBRARY
     try:
         count = LIBRARY.refresh()
     except Exception as exc:
-        log("library_refresh_failed", error=f"{type(exc).__name__}: {exc}"[-300:])
+        event("library_refresh_failed", error=f"{type(exc).__name__}: {exc}"[-300:])
         return "I couldn't reach the music server."
-    return f"Done. Your library has {_say_count(count, 'song')}."
+    return f"Done. Your library has {speech.count(count, 'song')}."
 
 
 @skills.skill("library_count",
               r"how many songs(?: are)?(?: do i have)?(?: in my(?: music)? library)?"
-              r"|what(?:'s| is) in my(?: music)? library", log=False)
+              r"|what(?:'s| is) in my(?: music)? library", log=False,
+              priority=skills.MEDIA + 20)
 def _library_count(match, text):
     if not LIBRARY.configured():
         return NO_LIBRARY
     songs = LIBRARY.everything()
     artists = {song.artist for song in songs if song.artist}
     albums = {song.album for song in songs if song.album}
-    return (f"Your library has {_say_count(len(songs), 'song')} by "
-            f"{_say_count(len(artists), 'artist')}, on {_say_count(len(albums), 'album')}.")
+    return (f"Your library has {speech.count(len(songs), 'song')} by "
+            f"{speech.count(len(artists), 'artist')}, on {speech.count(len(albums), 'album')}.")
 
 
 @skills.skill("music_shuffle",
               r"shuffle(?: all)?(?: of)?(?: my)?(?: pandora)?(?: stations| music)?"
-              r"|play (?:a )?(?:shuffle|quick ?mix)(?: of my stations)?")
+              r"|play (?:a )?(?:shuffle|quick ?mix)(?: of my stations)?",
+              priority=skills.MEDIA + 20)
 def _shuffle(match, text):
     if not configured():
         return NOT_SET_UP
@@ -1078,7 +1085,8 @@ def _shuffle(match, text):
 @skills.skill("music_play",
               r"(?:play|start|put on|turn on)(?: some| my| the)? (?:music|pandora|radio|tunes)" + _ON
               + r"|(?:play|put on)(?: me)? (?:something|anything|a song|some songs|songs)"
-              + r"|pandora|(?:open|start|play) pandora")
+              + r"|pandora|(?:open|start|play) pandora",
+              priority=skills.MEDIA + 20)
 def _play_any(match, text):
     if not configured():
         if library_ready() and LIBRARY.everything():
@@ -1110,14 +1118,15 @@ def _station_for(name, *, create):
     if existing is not None or not create:
         return (existing, False) if existing is not None else None
     station = MUSIC.pandora.create_station(item)
-    log("pandora_station_created", station=station.name, seed=describe_music(item))
+    event("pandora_station_created", station=station.name, seed=describe_music(item))
     return station, True
 
 
 @skills.skill("music_create",
               r"(?:create|make|start|build|set up|add)(?: me)?(?: a| an)?(?: new)?(?: pandora)? station"
               r" (?:for|from|of|with|based on|like|playing) (?P<name>.+)"
-              r"|(?:create|make|build|set up)(?: me)?(?: a| an)?(?: new)? (?P<name2>.+?) station")
+              r"|(?:create|make|build|set up)(?: me)?(?: a| an)?(?: new)? (?P<name2>.+?) station",
+              priority=skills.MEDIA + 20)
 def _create(match, text):
     if not configured():
         return NOT_SET_UP
@@ -1138,7 +1147,8 @@ def _create(match, text):
 
 @skills.skill("music_add_seed",
               r"add (?P<name>.+?) to (?:this|the|my)(?: current)? station"
-              r"|add (?P<name2>.+?) to (?:the |my )?(?P<station>.+?)(?: station| radio)")
+              r"|add (?P<name2>.+?) to (?:the |my )?(?P<station>.+?)(?: station| radio)",
+              priority=skills.MEDIA + 20)
 def _add_seed(match, text):
     if not configured():
         return None
@@ -1165,14 +1175,15 @@ def _add_seed(match, text):
         MUSIC.pandora.add_seed(item, station)
     except Exception as exc:
         return _pandora_failed(exc)
-    log("pandora_seed_added", station=station.name, seed=describe_music(item))
+    event("pandora_seed_added", station=station.name, seed=describe_music(item))
     return f"Added {describe_music(item)} to {station.name}."
 
 
 @skills.skill("music_delete_station",
               r"(?:delete|remove)(?: the| my)? (?:this|current|this current) station"
               r"|(?:delete|remove)(?: the| my)? (?P<name>.+?) station"
-              r"|(?:delete|remove)(?: the| my)? station (?:called |named )?(?P<name2>.+)")
+              r"|(?:delete|remove)(?: the| my)? station (?:called |named )?(?P<name2>.+)",
+              priority=skills.MEDIA + 20)
 def _delete_station(match, text):
     if not configured():
         return None
@@ -1196,7 +1207,7 @@ def _delete_station(match, text):
         MUSIC.pandora.delete_station(station)
     except Exception as exc:
         return _pandora_failed(exc)
-    log("pandora_station_deleted", station=station.name)
+    event("pandora_station_deleted", station=station.name)
     for other in list(MUSIC.sessions.values()):
         if other.station.token and other.station.token == station.token:
             other.stop()
@@ -1206,7 +1217,8 @@ def _delete_station(match, text):
 @skills.skill("music_station",
               r"(?P<verb>play|start|put on|switch to|change to|change the station to|listen to)(?: my| the)?"
               r"(?: some)?(?P<by> (?:music|songs) by)?(?: something like| songs like| music like)?"
-              r" (?P<name>.+?)" + _SOURCE)
+              r" (?P<name>.+?)" + _SOURCE,
+              priority=skills.MEDIA + 20)
 def _play_station(match, text):
     name = match.group("name")
     source = _source(match)

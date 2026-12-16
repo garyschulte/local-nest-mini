@@ -13,7 +13,7 @@ class AnnounceTests(unittest.TestCase):
     def setUp(self):
         self.speaker = Mock()
         self.speaker.play.return_value = {"played": True, "state": "PLAYING"}
-        patches = [patch.object(server, "PLAYER_ENABLED", True),
+        patches = [patch.object(server.cast, "ENABLED", True),
                    patch.object(server, "synthesize", return_value=Path("/tmp/reply-1.wav")),
                    patch.object(server, "player_for", return_value=self.speaker)]
         self.player_for = patches[2]
@@ -22,7 +22,7 @@ class AnnounceTests(unittest.TestCase):
             self.addCleanup(item.stop)
 
     def test_casts_synthesized_speech_to_the_chosen_speaker(self):
-        result = server.announce("Your timer is done.", "en", "192.0.2.11")
+        result = server.announce("Your timer is done.", "192.0.2.11")
         server.player_for.assert_called_once_with("192.0.2.11")
         url = self.speaker.play.call_args.args[0]
         self.assertTrue(url.endswith("/reply-1.wav"))
@@ -34,7 +34,7 @@ class AnnounceTests(unittest.TestCase):
             self.assertTrue(server.announce("Hello.")["player"]["played"])
 
     def test_refuses_when_cast_is_disabled_or_text_is_empty(self):
-        with patch.object(server, "PLAYER_ENABLED", False):
+        with patch.object(server.cast, "ENABLED", False):
             with self.assertRaisesRegex(RuntimeError, "PLAYER_ENABLED"):
                 server.announce("Hello.")
         with self.assertRaises(ValueError):
@@ -53,9 +53,9 @@ class SkillAnnouncerTests(unittest.TestCase):
 
     def test_skills_reach_the_announcer_without_importing_the_server(self):
         calls = []
-        skills.set_announcer(lambda text, lang, speaker: calls.append((text, lang, speaker)) or "ok")
+        skills.set_announcer(lambda text, speaker: calls.append((text, speaker)) or "ok")
         self.assertEqual(skills.announce("Done.", speaker="192.0.2.10"), "ok")
-        self.assertEqual(calls, [("Done.", "en", "192.0.2.10")])
+        self.assertEqual(calls, [("Done.", "192.0.2.10")])
 
     def test_missing_announcer_is_an_error(self):
         skills.set_announcer(None)

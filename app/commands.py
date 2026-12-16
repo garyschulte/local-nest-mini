@@ -12,8 +12,9 @@ never reaches the model or its summaries, and a restart clears it.
 import re
 import time
 
-from . import skills
-from .timers import _digits, _words, parse_duration, say_duration
+from . import skills, speech
+from .speech import say_duration
+from .timers import parse_duration
 
 DEFAULT_COUNT = 5
 MAX_SPOKEN = 10
@@ -50,7 +51,7 @@ def _count(text):
     text = text.strip()
     if text in _FEW:
         return _FEW[text]
-    digits = _digits(f" {text} ").strip()
+    digits = speech.digits(f" {text} ").strip()
     return int(digits) if digits.isdigit() else None
 
 
@@ -81,7 +82,7 @@ PATTERN = (
 )
 
 
-@skills.skill("command_history", PATTERN, log=False)
+@skills.skill("command_history", PATTERN, log=False, priority=skills.INFO + 10)
 def _history(match, text):
     groups = {key: value for key, value in match.groupdict().items() if value}
     spoken = skills.normalize(text)
@@ -109,10 +110,10 @@ def _speak(entries, count, seconds):
     if len(entries) == 1 and count == 1:
         head = "Your last command:"
     elif seconds is not None:
-        head = (f"{_words(len(entries)).capitalize()} command{'' if len(entries) == 1 else 's'}"
+        head = (f"{speech.words(len(entries)).capitalize()} command{'' if len(entries) == 1 else 's'}"
                 f" in the last {_say_span(seconds)}, newest first:")
     else:
-        head = f"Your last {_words(len(entries))} command{'' if len(entries) == 1 else 's'}, newest first:"
+        head = f"Your last {speech.words(len(entries))} command{'' if len(entries) == 1 else 's'}, newest first:"
     more = len(entries) - len(spoken)
-    tail = [f"And {_words(more)} more before that."] if more else []
+    tail = [f"And {speech.words(more)} more before that."] if more else []
     return " ".join([head, *lines, *tail])

@@ -1,13 +1,16 @@
 """Exercise resident-worker reuse, cancellation and recovery with a private fixture."""
 
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
-from app.fast_tts import FastTTS
+from app.fast_tts import FastTTS, piper_voice
+from app.piper_names import piper_name
 from app.tasks import TaskCancelled
 
 
@@ -146,6 +149,24 @@ class ResidentTTSTests(unittest.TestCase):
         self.assertTrue(calls)
         self.assertEqual(self.client.proc.pid, pid)
         self.assertIsNone(self.client.proc.poll())
+
+
+
+class PiperNameTests(unittest.TestCase):
+    def test_names_are_spelled_as_their_files(self):
+        for name, expected in {"EN_us-lessac-medium": "en_US-lessac-medium",
+                               "en_GB-alba-medium": "en_GB-alba-medium", "alba": "alba"}.items():
+            with self.subTest(name=name):
+                self.assertEqual(piper_name(name), expected)
+        with patch.dict("os.environ", {"PIPER_VOICE": "EN_GB-alba-medium"}):
+            self.assertEqual(piper_voice(), "en_GB-alba-medium")
+
+    def test_isolated_worker_finds_the_shared_helper(self):
+        # The worker runs as `python -I app/fast_tts_worker.py`, outside the app package.
+        worker = Path(__file__).resolve().parent.parent / "app/fast_tts_worker.py"
+        result = subprocess.run([sys.executable, "-I", str(worker), "--help"], cwd=tempfile.gettempdir(),
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

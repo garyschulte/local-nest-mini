@@ -235,21 +235,6 @@ that spoke and its timing. Square-bracket sound tags an LLM may emit
 Local-infra Compose builds the Piper environment and mounts local model assets
 read-only.
 
-### Azure Voice Live
-
-Set `NEST_VOICE_LIVE=1` in `.env` to stream Nest microphone audio to Azure
-Voice Live and send replies over a single live MP3 Cast stream. Use an Azure
-OpenAI resource in `LLM_BASE_URL` and configure `LLM_MODEL` and `LLM_API_KEY`
-for that resource. This mode requires `PLAYER_ENABLED=1` and the local Cast
-receiver assets. The assistant uses Azure Speech for transcription and streams
-Ava for replies. Piper speaks the tool announcements and fallback replies.
-
-The Nest endpointer closes the native turn quietly before Cast playback.
-Tool calls can start Cast with a short spoken status, one per turn. If Voice
-Live fails before the answer starts, the assistant tries local transcription
-and the existing text pipeline. Set `NEST_VOICE_LIVE=0` to return to native
-reply playback.
-
 ### Optional Vulkan transcription
 
 From local-infra, use the overlay for the assistant container on a machine with a

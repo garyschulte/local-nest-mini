@@ -9,7 +9,6 @@ live in both directions.
 from __future__ import annotations
 
 import asyncio
-import os
 import ssl
 import time
 
@@ -20,6 +19,7 @@ from h2.events import (
     StreamEnded, StreamReset, TrailersReceived, WindowUpdated,
 )
 
+from app.config import env_bool
 from app.native import AUDIO_FIELD, _fields, build_response
 from app.s3_audio import extract_flac_segments, extract_query_audio
 from app.s3_server import (
@@ -331,7 +331,7 @@ class RelayServer:
 
 
 async def main():
-    if os.environ.get("ALLOW_GOOGLE_UPSTREAM", "0") != "1":
+    if not env_bool("ALLOW_GOOGLE_UPSTREAM", False):
         raise SystemExit("Google upstream is disabled; use the local app.s3_server endpoint")
     server = RelayServer()
     listener = await asyncio.start_server(server.handle, "127.0.0.1", S3_PORT, ssl=tls_context())

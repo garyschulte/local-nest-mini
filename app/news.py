@@ -13,20 +13,19 @@ they do for music, and the news pauses while you talk.
 
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-import json
-import os
 import re
 import threading
 import time
 import urllib.request
 import xml.etree.ElementTree as ElementTree
 
-from . import music, player, skills
-from .timers import _words
+from .config import env_float, env_str
+from . import music, player, skills, speech
+from .log import failure
 
 DEFAULT_FEEDS = ("npr=https://feeds.npr.org/500005/podcast.xml,"
                  "bbc=https://podcasts.files.bbci.co.uk/p02nq0gn.rss")
-TIMEOUT = float(os.environ.get("NEWS_TIMEOUT", "8"))
+TIMEOUT = env_float("NEWS_TIMEOUT", 8.0)
 CACHE_SECONDS = 300
 # Other ways of saying a feed's name.
 _ALIASES = {"npr": ("npr", "n p r", "national public radio", "npr news now"),
@@ -35,7 +34,7 @@ _ALIASES = {"npr": ("npr", "n p r", "national public radio", "npr news now"),
 
 def feeds():
     """{name: url}, in the order given; NEWS_FEEDS= (empty) turns the news off."""
-    raw = os.environ.get("NEWS_FEEDS", DEFAULT_FEEDS)
+    raw = env_str("NEWS_FEEDS", DEFAULT_FEEDS)
     found = {}
     for part in raw.split(","):
         name, _, url = part.partition("=")
@@ -136,12 +135,12 @@ def say_age(published, now=None):
     if minutes < 2:
         return "just now"
     if minutes < 60:
-        return f"{_words(minutes)} minutes ago"
+        return f"{speech.words(minutes)} minutes ago"
     hours = minutes // 60
     if hours < 24:
-        return "an hour ago" if hours == 1 else f"{_words(hours)} hours ago"
+        return "an hour ago" if hours == 1 else f"{speech.words(hours)} hours ago"
     days = hours // 24
-    return "yesterday" if days == 1 else f"{_words(days)} days ago"
+    return "yesterday" if days == 1 else f"{speech.words(days)} days ago"
 
 
 def _named(spoken):
@@ -165,7 +164,8 @@ _NEWS = (_VERB + r"(?:the )?(?:latest |current )?(?:(?P<all>all the|all|every) )
          r"|(?P<roundup>(?:play |give me )?(?:a |the )?news roundup)")
 
 
-@skills.skill("news", _NEWS, before=("music_station", "music_play", "music_resume"))
+# Ahead of music's "play ..." skills (MEDIA + 20), so "play the news" is not a station.
+@skills.skill("news", _NEWS, priority=skills.MEDIA + 10)
 def _news(match, text):
     available = feeds()
     if not available:
@@ -193,7 +193,7 @@ def _news(match, text):
             episodes.append(latest(name, available[name]))
         except Exception as exc:
             failed.append(name)
-            print(json.dumps({"kind": "news_feed_failed", "feed": name, "error": str(exc)[-300:]}), flush=True)
+            failure("news_feed_failed", exc, limit=300, feed=name)
     if not episodes:
         return "I couldn't get the news just now."
     source = NewsSource(" and ".join(episode.show for episode in episodes), episodes)
@@ -203,8 +203,8 @@ def _news(match, text):
     if first.published:
         reply += f", from {say_age(first.published)}"
     if len(episodes) > 1:
-        reply += f", then {music._list([episode.show for episode in episodes[1:]])}"
+        reply += f", then {speech.join_list([episode.show for episode in episodes[1:]])}"
     reply += "."
     if failed:
-        reply += f" I couldn't get {music._list([name.upper() for name in failed])}."
+        reply += f" I couldn't get {speech.join_list([name.upper() for name in failed])}."
     return reply

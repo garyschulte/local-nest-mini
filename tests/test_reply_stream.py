@@ -1,21 +1,19 @@
 """Streaming boundaries, native line output, and ordered native-to-Cast handoff."""
 
 import os
-import json
-from http.server import ThreadingHTTPServer
 import sys
 import tempfile
 import threading
 import time
 import unittest
 import wave
-from urllib.request import Request, urlopen
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from app.reply_stream import ReplyStreams
 from app.sentences import LineBuffer
 from app.tasks import TaskStore, TaskCancelled
+from tests.support import post_json, serving
 
 
 class LineTests(unittest.TestCase):
@@ -56,7 +54,7 @@ class ReplyStreamTests(unittest.TestCase):
         self.fail("Streaming worker did not finish")
 
     def manager(self, respond, synthesize=None, guard=.01, **options):
-        def clips(next_line, lang, task_id):
+        def clips(next_line, task_id):
             while True:
                 line = next_line()
                 if line is None:
@@ -78,7 +76,7 @@ class ReplyStreamTests(unittest.TestCase):
             on_sentence("First.")
             on_sentence("Second.")
             return "First. Second."
-        def clips(next_line, lang, task_id):
+        def clips(next_line, task_id):
             while (line := next_line()) is not None:
                 path = self.root / f"{len(list(self.root.iterdir()))}.wav"
                 with wave.open(str(path), "wb") as audio:
@@ -88,7 +86,7 @@ class ReplyStreamTests(unittest.TestCase):
         done = []
         manager = self.manager(respond, clips, on_done=lambda *args: done.append(args))
         task = self.store.create()["id"]
-        first = manager.start(task, "hello", "en", speaker="kitchen", cast=False)
+        first = manager.start(task, "hello", speaker="kitchen", cast=False)
         self.assertEqual(first["response"], "First. Second.")
         with wave.open(first["audio_path"]) as audio:
             self.assertEqual(audio.getnframes(), 4410)  # both sentences
@@ -110,7 +108,7 @@ class ReplyStreamTests(unittest.TestCase):
             return players[speaker]
         manager = self.manager(respond, on_done=lambda *args: done.append(args), player_for=player_for)
         task = self.store.create()["id"]
-        manager.start(task, "hello", "en", speaker="kitchen")
+        manager.start(task, "hello", speaker="kitchen")
         manager.deliver(task, 100)
         self.wait(lambda: not manager.jobs)
         self.assertEqual(players["kitchen"].play.call_count, 1)
@@ -137,7 +135,7 @@ class ReplyStreamTests(unittest.TestCase):
         self.player.play.side_effect = play
         manager = self.manager(respond)
         task = self.store.create(source="nest")
-        first = manager.start(task['id'], "hello", "en")
+        first = manager.start(task['id'], "hello")
         self.assertEqual(first['response'], "First.")
         self.assertEqual(self.store.get(task['id'])['stages'][0]['status'], 'loading')
         self.player.play.assert_not_called()
@@ -174,7 +172,7 @@ class ReplyStreamTests(unittest.TestCase):
         self.player.play.side_effect = play
         manager = self.manager(respond)
         task = self.store.create()
-        manager.start(task['id'], "hello", "en")
+        manager.start(task['id'], "hello")
         manager.deliver(task['id'], 10)
         self.assertTrue(casting.wait(2))
         self.store.cancel(task['id'])
@@ -189,7 +187,7 @@ class ReplyStreamTests(unittest.TestCase):
 
         manager = self.manager(respond, guard=60)
         task_id = self.store.create()["id"]
-        manager.start(task_id, "hello", "en")
+        manager.start(task_id, "hello")
         manager.deliver(task_id, 123, speech_to_native_ms=2500)
         self.wait(lambda: not manager.jobs)
         self.player.play.assert_not_called()
@@ -204,7 +202,7 @@ class ReplyStreamTests(unittest.TestCase):
             return "First. Second."
         manager = self.manager(respond)
         task = self.store.create()
-        manager.start(task['id'], "hello", "en")
+        manager.start(task['id'], "hello")
         manager.deliver(task['id'], 0, "connection lost")
         self.wait(lambda: not manager.jobs)
         self.player.play.assert_not_called()
@@ -220,7 +218,7 @@ class ReplyStreamTests(unittest.TestCase):
         manager = self.manager(respond, clips)
         task = self.store.create()
         with self.assertRaisesRegex(RuntimeError, "synthesis failed"):
-            manager.start(task['id'], "hello", "en")
+            manager.start(task['id'], "hello")
         self.wait(lambda: not manager.jobs)
         self.assertEqual(self.store.get(task['id'])['status'], 'error')
 
@@ -235,9 +233,6 @@ class ReplyStreamTests(unittest.TestCase):
             on_sentence("Second.")
             return "First.\nSecond."
         manager = self.manager(respond)
-        class QuietHandler(server.Handler):
-            def log_message(self, *args):
-                pass
         cast_assets = self.root / "cast"
         cast_assets.mkdir()
         for name in server.CAST_SDK_FILES:
@@ -246,17 +241,12 @@ class ReplyStreamTests(unittest.TestCase):
              patch.object(server, 'STREAMS', manager), \
              patch.object(server, 'DATA_DIR', self.root), \
              patch.object(server, 'OUTPUT_MODE', 'native'), \
-             patch.object(server, 'PLAYER_ENABLED', True), \
-             patch.object(server.PLAYER, 'available', return_value=True):
+             patch.object(server.cast, 'ENABLED', True), \
+             patch.object(server.PLAYER, 'available', return_value=True), \
+             serving(server.Handler) as http:
             self.assertTrue(server._cast_ready())
-            http = ThreadingHTTPServer(('127.0.0.1', 0), QuietHandler)
-            worker = threading.Thread(target=http.serve_forever, daemon=True)
-            worker.start()
             def post(path, data):
-                request = Request(f'http://127.0.0.1:{http.server_port}{path}',
-                                  data=json.dumps(data).encode(), headers={'Content-Type': 'application/json'})
-                with urlopen(request, timeout=2) as response:
-                    return json.load(response)
+                return post_json(http.url + path, data, timeout=2)
             try:
                 first = post('/answer', {'text': 'hello', 'lang': 'en', 'native_ack': True})
                 self.assertTrue(first['streaming'])
@@ -272,9 +262,6 @@ class ReplyStreamTests(unittest.TestCase):
                 self.assertEqual(self.store.get(first['task_id'])['status'], 'done')
             finally:
                 gate.set()
-                http.shutdown()
-                http.server_close()
-                worker.join()
 
 
 if __name__ == '__main__':

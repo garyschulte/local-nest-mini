@@ -1,6 +1,6 @@
 """Exercise the LLM wire protocol and reply-to-playback path without providers."""
 
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 import os
 from pathlib import Path
@@ -8,10 +8,10 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import Mock, patch
-from urllib.request import Request, urlopen
 
-from app import processor
+from app import conversation, llm, processor
 from app.tasks import TaskCancelled, TaskStore
+from tests.support import post_json, serving
 
 
 class FakeAPI(BaseHTTPRequestHandler):
@@ -31,34 +31,19 @@ class FakeAPI(BaseHTTPRequestHandler):
             self.server.release.wait(3)
         self.wfile.write(self.server.bodies.pop(0) if self.server.bodies else self.server.body)
 
-    def log_message(self, *args):
-        pass
-
 
 class ProcessorTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.api = ThreadingHTTPServer(("127.0.0.1", 0), FakeAPI)
-        cls.thread = threading.Thread(target=cls.api.serve_forever, daemon=True)
-        cls.thread.start()
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.api.shutdown()
-        cls.api.server_close()
-        cls.thread.join()
+        cls.api = cls.enterClassContext(serving(FakeAPI))
 
     def setUp(self):
-        history = patch.object(processor, "_history", processor.deque())
-        history.start()
-        self.addCleanup(history.stop)
-        for name, value in (("_history_seen", 0.0), ("_summary", ""),
-                            ("_compacting", False), ("_generation", 0)):
-            reset = patch.object(processor, name, value)
-            reset.start()
-            self.addCleanup(reset.stop)
+        fresh = patch.object(conversation, "current", conversation.Conversation())
+        fresh.start()
+        self.addCleanup(fresh.stop)
+        self.conv = conversation.current
         # Run the background compaction inline; the lock is released by then.
-        inline = patch.object(processor, "_spawn", lambda target, args: target(*args))
+        inline = patch.object(conversation, "_spawn", lambda target, args: target(*args))
         inline.start()
         self.addCleanup(inline.stop)
         self.api.requests = []
@@ -71,7 +56,7 @@ class ProcessorTests(unittest.TestCase):
         self.reply = "Hello! How are you?"
         self.api.body = json.dumps({"choices": [{"message": {"content": self.reply}}]}).encode()
         env = patch.dict(os.environ, {
-            "LLM_BASE_URL": f"http://127.0.0.1:{self.api.server_port}/v1/",
+            "LLM_BASE_URL": f"{self.api.url}/v1/",
             "LLM_MODEL": "local-model",
         }, clear=True)
         env.start()
@@ -111,27 +96,27 @@ class ProcessorTests(unittest.TestCase):
     def test_history_trims_in_chunks_to_keep_the_prompt_prefix_stable(self):
         # A rolling window would change the first message every turn and void
         # the model's prompt cache; trimming in chunks keeps it stable.
-        with patch.object(processor, "HISTORY_LIMIT", 6), \
-                patch.object(processor, "HISTORY_KEEP", 2), \
-                patch.object(processor, "HISTORY_SUMMARY", False):
+        with patch.object(conversation, "HISTORY_LIMIT", 6), \
+                patch.object(conversation, "HISTORY_KEEP", 2), \
+                patch.object(conversation, "HISTORY_SUMMARY", False):
             starts = []
             for turn in range(8):
                 self.api.body = json.dumps(
                     {"choices": [{"message": {"content": f"answer {turn}"}}]}).encode()
                 processor.respond(f"question {turn}")
                 starts.append(self.api.requests[-1]["body"]["messages"][1:2])
-                self.assertLessEqual(len(processor._history), 6)
+                self.assertLessEqual(len(self.conv.history), 6)
             # Eight turns, but the prefix moved only when a trim happened.
             changes = sum(1 for a, b in zip(starts, starts[1:]) if a != b)
             self.assertLessEqual(changes, 3)
-            self.assertEqual(list(processor._history)[-2:], [
+            self.assertEqual(list(self.conv.history)[-2:], [
                 {"role": "user", "content": "question 7"},
                 {"role": "assistant", "content": "answer 7"},
             ])
 
     def test_trimming_summarises_instead_of_discarding(self):
-        with patch.object(processor, "HISTORY_LIMIT", 4), \
-                patch.object(processor, "HISTORY_KEEP", 2):
+        with patch.object(conversation, "HISTORY_LIMIT", 4), \
+                patch.object(conversation, "HISTORY_KEEP", 2):
             for turn in range(2):
                 self.api.body = json.dumps(
                     {"choices": [{"message": {"content": f"answer {turn}"}}]}).encode()
@@ -142,10 +127,10 @@ class ProcessorTests(unittest.TestCase):
             processor.respond("question 2")
         # The summariser saw the dropped exchanges, not the persona prompt.
         summary_request = self.api.requests[-1]["body"]["messages"]
-        self.assertEqual(summary_request[0]["content"], processor.SUMMARY_PROMPT)
+        self.assertEqual(summary_request[0]["content"], conversation.SUMMARY_PROMPT)
         self.assertIn("question 0", summary_request[1]["content"])
-        self.assertEqual(processor._summary, "notes about earlier")
-        self.assertEqual(len(processor._history), 2)
+        self.assertEqual(self.conv.summary, "notes about earlier")
+        self.assertEqual(len(self.conv.history), 2)
         # ... and the next turn carries the summary instead of the raw history.
         self.api.body = json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode()
         processor.respond("question 3")
@@ -161,11 +146,11 @@ class ProcessorTests(unittest.TestCase):
         self.assertEqual(state["messages"], 2)
         self.assertEqual(state["summary"], "")
         self.assertFalse(state["summarising"])
-        self.assertEqual(state["limit"], processor.HISTORY_LIMIT)
+        self.assertEqual(state["limit"], conversation.HISTORY_LIMIT)
 
     def test_context_snapshot_lists_what_the_model_is_sent(self):
         processor.respond("Remember this")
-        processor._summary = "notes about earlier"
+        self.conv.summary = "notes about earlier"
         snapshot = processor.context_snapshot()
         self.assertEqual([m["kind"] for m in snapshot["sent"]],
                          ["instructions", "summary", "message", "message"])
@@ -176,57 +161,57 @@ class ProcessorTests(unittest.TestCase):
 
     def test_compact_conversation_keeps_the_newest(self):
         self.assertEqual(processor.compact_conversation(), (0, 0))
-        with patch.object(processor, "HISTORY_KEEP", 2), \
-                patch.object(processor, "_summarize", return_value="short notes"):
+        with patch.object(conversation, "HISTORY_KEEP", 2), \
+                patch.object(conversation, "_summarize", return_value="short notes"):
             for turn in range(3):
                 processor.respond(f"question {turn}")
             self.assertEqual(processor.compact_conversation(), (4, 2))
-        self.assertEqual(processor._summary, "short notes")
-        self.assertEqual(len(processor._history), 2)
+        self.assertEqual(self.conv.summary, "short notes")
+        self.assertEqual(len(self.conv.history), 2)
 
     def test_failed_summary_falls_back_to_truncation(self):
-        with patch.object(processor, "HISTORY_LIMIT", 4), \
-                patch.object(processor, "HISTORY_KEEP", 2):
+        with patch.object(conversation, "HISTORY_LIMIT", 4), \
+                patch.object(conversation, "HISTORY_KEEP", 2):
             for turn in range(2):
                 processor.respond(f"question {turn}")
-            with patch.object(processor, "_summarize", side_effect=RuntimeError("no")):
+            with patch.object(conversation, "_summarize", side_effect=RuntimeError("no")):
                 processor.respond("question 2")
-        self.assertEqual(processor._summary, "")
-        self.assertEqual(len(processor._history), 2)
-        self.assertFalse(processor._compacting)
+        self.assertEqual(self.conv.summary, "")
+        self.assertEqual(len(self.conv.history), 2)
+        self.assertFalse(self.conv.compacting)
 
     def test_summary_is_discarded_if_the_conversation_was_reset(self):
         captured = []
-        with patch.object(processor, "HISTORY_LIMIT", 4), \
-                patch.object(processor, "HISTORY_KEEP", 2), \
-                patch.object(processor, "_spawn", lambda target, args: captured.append((target, args))):
+        with patch.object(conversation, "HISTORY_LIMIT", 4), \
+                patch.object(conversation, "HISTORY_KEEP", 2), \
+                patch.object(conversation, "_spawn", lambda target, args: captured.append((target, args))):
             for turn in range(3):
                 processor.respond(f"question {turn}")
         self.assertTrue(captured)
         processor.reset_history()
         target, args = captured[0]
-        with patch.object(processor, "_summarize", return_value="stale notes"):
+        with patch.object(conversation, "_summarize", return_value="stale notes"):
             target(*args)
-        self.assertEqual(processor._summary, "")
-        self.assertEqual(list(processor._history), [])
+        self.assertEqual(self.conv.summary, "")
+        self.assertEqual(list(self.conv.history), [])
 
     def test_summarising_can_be_disabled(self):
-        with patch.object(processor, "HISTORY_LIMIT", 4), \
-                patch.object(processor, "HISTORY_KEEP", 2), \
-                patch.object(processor, "HISTORY_SUMMARY", False), \
-                patch.object(processor, "_summarize", side_effect=AssertionError("called")):
+        with patch.object(conversation, "HISTORY_LIMIT", 4), \
+                patch.object(conversation, "HISTORY_KEEP", 2), \
+                patch.object(conversation, "HISTORY_SUMMARY", False), \
+                patch.object(conversation, "_summarize", side_effect=AssertionError("called")):
             for turn in range(3):
                 processor.respond(f"question {turn}")
-        self.assertEqual(processor._summary, "")
-        self.assertEqual(len(processor._history), 2)
+        self.assertEqual(self.conv.summary, "")
+        self.assertEqual(len(self.conv.history), 2)
 
     def test_idle_conversations_are_forgotten(self):
         processor.respond("Remember this")
-        self.assertTrue(processor._history)
-        with patch.object(processor, "HISTORY_IDLE_SECONDS", 60), \
-                patch.object(processor, "HISTORY_IDLE_ACTION", "forget"), \
+        self.assertTrue(self.conv.history)
+        with patch.object(conversation, "HISTORY_IDLE_SECONDS", 60), \
+                patch.object(conversation, "HISTORY_IDLE_ACTION", "forget"), \
                 patch.object(processor.time, "time",
-                             return_value=processor._history_seen + 61):
+                             return_value=self.conv.seen + 61):
             processor.respond("Unrelated question")
         # Only the new exchange survives the idle reset.
         self.assertEqual(self.api.requests[-1]["body"]["messages"], [
@@ -236,16 +221,16 @@ class ProcessorTests(unittest.TestCase):
 
     def test_idle_conversations_are_compacted_before_the_next_question(self):
         processor.respond("Remember this")
-        later = processor._history_seen + 61
-        with patch.object(processor, "HISTORY_IDLE_SECONDS", 60), \
-                patch.object(processor, "_summarize", return_value="They asked me to remember this.") as write:
-            processor.idle_check(later - 2)  # not idle yet
+        later = self.conv.seen + 61
+        with patch.object(conversation, "HISTORY_IDLE_SECONDS", 60), \
+                patch.object(conversation, "_summarize", return_value="They asked me to remember this.") as write:
+            self.conv.idle_check(later - 2)  # not idle yet
             write.assert_not_called()
-            processor.idle_check(later)
+            self.conv.idle_check(later)
         write.assert_called_once()
-        self.assertEqual(list(processor._history), [])
-        self.assertEqual(processor._summary, "They asked me to remember this.")
-        with patch.object(processor, "HISTORY_IDLE_SECONDS", 60), \
+        self.assertEqual(list(self.conv.history), [])
+        self.assertEqual(self.conv.summary, "They asked me to remember this.")
+        with patch.object(conversation, "HISTORY_IDLE_SECONDS", 60), \
                 patch.object(processor.time, "time", return_value=later + 1):
             processor.respond("Next question")
         self.assertEqual(self.api.requests[-1]["body"]["messages"], [
@@ -256,65 +241,132 @@ class ProcessorTests(unittest.TestCase):
 
     def test_idle_compaction_at_the_next_turn_when_the_watcher_did_not_run(self):
         processor.respond("Remember this")
-        with patch.object(processor, "HISTORY_IDLE_SECONDS", 60), \
-                patch.object(processor, "_summarize", return_value="notes"), \
-                patch.object(processor.time, "time", return_value=processor._history_seen + 61):
+        with patch.object(conversation, "HISTORY_IDLE_SECONDS", 60), \
+                patch.object(conversation, "_summarize", return_value="notes"), \
+                patch.object(processor.time, "time", return_value=self.conv.seen + 61):
             processor.respond("Next question")
-        self.assertEqual(processor._summary, "notes")
-        self.assertEqual(len(processor._history), 2)  # only the new exchange
-        self.assertEqual(processor._history[0]["content"], "Next question")
+        self.assertEqual(self.conv.summary, "notes")
+        self.assertEqual(len(self.conv.history), 2)  # only the new exchange
+        self.assertEqual(self.conv.history[0]["content"], "Next question")
+
+    def test_a_slow_idle_summary_does_not_hold_up_the_next_turn(self):
+        processor.respond("Remember this")
+        started, release = threading.Event(), threading.Event()
+        threads = []
+
+        def slow_summary(messages, previous):
+            started.set()
+            release.wait(10)
+            return "They asked me to remember this."
+
+        def spawn(target, args):
+            threads.append(threading.Thread(target=target, args=args, daemon=True))
+            threads[-1].start()
+
+        replies = []
+        try:
+            with patch.object(conversation, "HISTORY_IDLE_SECONDS", 60), \
+                    patch.object(conversation, "_spawn", spawn), \
+                    patch.object(conversation, "_summarize", side_effect=slow_summary), \
+                    patch.object(processor.time, "time", return_value=self.conv.seen + 61):
+                turn = threading.Thread(target=lambda: replies.append(processor.respond("Next question")))
+                turn.start()
+                turn.join(5)
+                self.assertFalse(turn.is_alive(), "respond() waited for the idle summary")
+                self.assertTrue(started.wait(5))
+                self.assertFalse(release.is_set())
+                self.assertEqual(replies, [self.reply])
+                # The new turn starts fresh, with the previous (empty) summary.
+                self.assertEqual(self.api.requests[-1]["body"]["messages"], [
+                    {"role": "system", "content": processor.SYSTEM_PROMPT},
+                    {"role": "user", "content": "Next question"},
+                ])
+                self.assertTrue(processor.history_state()["summarising"])
+                # Nothing holds the conversation while the summary is written.
+                self.assertTrue(self.conv.lock.acquire(timeout=1))
+                self.conv.lock.release()
+        finally:
+            release.set()
+            for thread in threads:
+                thread.join(5)
+        self.assertEqual(self.conv.summary, "They asked me to remember this.")
+        self.assertEqual([m["content"] for m in self.conv.history], ["Next question", self.reply])
+        self.assertFalse(processor.history_state()["summarising"])
+
+    def test_a_failed_idle_summary_puts_the_conversation_back(self):
+        processor.respond("Remember this")
+        with patch.object(conversation, "HISTORY_IDLE_SECONDS", 60), \
+                patch.object(conversation, "_summarize", side_effect=RuntimeError("down")), \
+                patch.object(processor.time, "time", return_value=self.conv.seen + 61):
+            processor.respond("Next question")
+        self.assertEqual([m["content"] for m in self.conv.history][::2], ["Remember this", "Next question"])
+        self.assertEqual((self.conv.summary, self.conv.pending, self.conv.compacting), ("", [], 0))
+
+    def test_an_idle_summary_is_discarded_if_the_conversation_is_forgotten(self):
+        processor.respond("Remember this")
+        captured = []
+        with patch.object(conversation, "HISTORY_IDLE_SECONDS", 60), \
+                patch.object(conversation, "_spawn", lambda target, args: captured.append((target, args))), \
+                patch.object(processor.time, "time", return_value=self.conv.seen + 61):
+            processor.respond("Next question")
+        processor.reset_history()
+        target, args = captured[0]
+        with patch.object(conversation, "_summarize", return_value="stale notes"):
+            target(*args)
+        self.assertEqual((self.conv.summary, list(self.conv.history)), ("", []))
+        self.assertFalse(self.conv.compacting)
 
     def test_failed_idle_compaction_keeps_the_history(self):
         processor.respond("Remember this")
-        with patch.object(processor, "HISTORY_IDLE_SECONDS", 60), \
-                patch.object(processor, "_idle_failed_at", 0.0), \
-                patch.object(processor, "_summarize", side_effect=RuntimeError("down")) as write:
-            processor.idle_check(processor._history_seen + 61)
-            processor.idle_check(processor._history_seen + 62)  # waits before retrying
+        with patch.object(conversation, "HISTORY_IDLE_SECONDS", 60), \
+                patch.object(self.conv, "idle_failed_at", 0.0), \
+                patch.object(conversation, "_summarize", side_effect=RuntimeError("down")) as write:
+            self.conv.idle_check(self.conv.seen + 61)
+            self.conv.idle_check(self.conv.seen + 62)  # waits before retrying
         self.assertEqual(write.call_count, 1)
-        self.assertEqual(len(processor._history), 2)
+        self.assertEqual(len(self.conv.history), 2)
 
     def test_compact_now_keeps_the_newest_messages(self):
         for turn in range(3):
             processor.respond(f"question {turn}")
-        with patch.object(processor, "_summarize", return_value="earlier notes") as write:
-            self.assertEqual(processor.compact_now(2), 4)
+        with patch.object(conversation, "_summarize", return_value="earlier notes") as write:
+            self.assertEqual(self.conv.compact_now(2), 4)
         self.assertEqual(write.call_args[0][0][0]["content"], "question 0")
-        self.assertEqual(processor._summary, "earlier notes")
-        self.assertEqual(processor._history[0]["content"], "question 2")
+        self.assertEqual(self.conv.summary, "earlier notes")
+        self.assertEqual(self.conv.history[0]["content"], "question 2")
 
     def test_compact_now_discards_a_background_summary_in_flight(self):
         captured = []
-        with patch.object(processor, "HISTORY_LIMIT", 4), \
-                patch.object(processor, "HISTORY_KEEP", 2), \
-                patch.object(processor, "_spawn", lambda target, args: captured.append((target, args))):
+        with patch.object(conversation, "HISTORY_LIMIT", 4), \
+                patch.object(conversation, "HISTORY_KEEP", 2), \
+                patch.object(conversation, "_spawn", lambda target, args: captured.append((target, args))):
             for turn in range(3):
                 processor.respond(f"question {turn}")
-        with patch.object(processor, "_summarize", return_value="now"):
-            processor.compact_now(0)
+        with patch.object(conversation, "_summarize", return_value="now"):
+            self.conv.compact_now(0)
         target, args = captured[0]
-        with patch.object(processor, "_summarize", return_value="stale"):
+        with patch.object(conversation, "_summarize", return_value="stale"):
             target(*args)
-        self.assertEqual(processor._summary, "now")
-        self.assertEqual(list(processor._history), [])
+        self.assertEqual(self.conv.summary, "now")
+        self.assertEqual(list(self.conv.history), [])
 
     def test_the_conversation_survives_a_restart(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "conversation.json"
-            with patch.object(processor, "_store_path", None):
+            with patch.object(self.conv, "store_path", None):
                 processor.load_history(path)  # nothing saved yet
                 processor.respond("Remember this")
-                processor._summary = "older notes"
+                self.conv.summary = "older notes"
                 processor.respond("And this")
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
                 saved = json.loads(path.read_text())
                 self.assertEqual(len(saved["history"]), 4)
-                processor._history.clear()
-                processor._summary = ""
+                self.conv.history.clear()
+                self.conv.summary = ""
                 processor.load_history(path)
-                self.assertEqual([m["content"] for m in processor._history][::2],
+                self.assertEqual([m["content"] for m in self.conv.history][::2],
                                  ["Remember this", "And this"])
-                self.assertEqual(processor._summary, "older notes")
+                self.assertEqual(self.conv.summary, "older notes")
                 processor.reset_history()
                 self.assertEqual(json.loads(path.read_text())["history"], [])
                 self.assertEqual(json.loads(path.read_text())["summary"], "")
@@ -323,17 +375,17 @@ class ProcessorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "conversation.json"
             path.write_text("{not json")
-            with patch.object(processor, "_store_path", None):
+            with patch.object(self.conv, "store_path", None):
                 processor.load_history(path)
-            self.assertEqual(list(processor._history), [])
+            self.assertEqual(list(self.conv.history), [])
 
     def test_reset_history_clears_the_conversation(self):
         processor.respond("Remember this")
-        with patch.object(processor, "_summary", "old notes"):
+        with patch.object(self.conv, "summary", "old notes"):
             pass
         self.assertEqual(processor.reset_history(), 2)
-        self.assertEqual(processor._summary, "")
-        self.assertEqual(list(processor._history), [])
+        self.assertEqual(self.conv.summary, "")
+        self.assertEqual(list(self.conv.history), [])
         processor.respond("Fresh start")
         self.assertEqual(self.api.requests[-1]["body"]["messages"], [
             {"role": "system", "content": processor.SYSTEM_PROMPT},
@@ -342,15 +394,15 @@ class ProcessorTests(unittest.TestCase):
 
     def test_failed_and_cancelled_turns_leave_context_unchanged(self):
         processor.respond("Remember this")
-        saved = list(processor._history)
+        saved = list(self.conv.history)
         for failure in (TimeoutError(), TaskCancelled("interrupted")):
-            with patch.object(processor, "urlopen", side_effect=failure):
+            with patch.object(llm, "urlopen", side_effect=failure):
                 if isinstance(failure, TaskCancelled):
                     with self.assertRaises(TaskCancelled):
                         processor.respond("discard this")
                 else:
                     processor.respond("discard this")
-            self.assertEqual(list(processor._history), saved)
+            self.assertEqual(list(self.conv.history), saved)
         processor.respond("Follow up")
         self.assertEqual(self.api.requests[-1]["body"]["messages"][1:-1], saved)
 
@@ -418,7 +470,7 @@ class ProcessorTests(unittest.TestCase):
                          ["search results", "page content"])
         self.assertEqual([t["function"]["name"] for t in self.api.requests[0]["body"]["tools"]],
                          ["web_search", "news_search"])
-        self.assertEqual(list(processor._history), [
+        self.assertEqual(list(self.conv.history), [
             {"role": "user", "content": "What happened today?"},
             {"role": "assistant", "content": "Here is the verified answer."},
         ])
@@ -438,7 +490,7 @@ class ProcessorTests(unittest.TestCase):
             self.assertEqual(processor.respond("More details"), "Follow-up answer")
             self.assertEqual(execute.call_count, 6)
             self.assertEqual(self.api.requests[6]["body"]["tool_choice"], "auto")
-            self.assertEqual(len(processor._history), 4)
+            self.assertEqual(len(self.conv.history), 4)
 
     def test_brave_offers_search_only_and_allows_two_calls(self):
         rounds = [{"content": None, "tool_calls": [self.tool_call(i)]} for i in range(2)]
@@ -482,7 +534,7 @@ class ProcessorTests(unittest.TestCase):
             self.assertIn("tool use was disabled", processor.respond("Research"))
             self.assertEqual(execute.call_count, 5)
         self.assertEqual(len(self.api.requests), 6)
-        self.assertEqual(list(processor._history), [])
+        self.assertEqual(list(self.conv.history), [])
 
     @staticmethod
     def sse(*deltas, finish="stop"):
@@ -510,14 +562,14 @@ class ProcessorTests(unittest.TestCase):
                 self.assertTrue(heard.wait(2), "first sentence waited for the full response")
                 self.assertEqual(lines, ["Hello."])
                 self.assertTrue(worker.is_alive())
-                self.assertEqual(list(processor._history), [])
+                self.assertEqual(list(self.conv.history), [])
             finally:
                 self.api.release.set()
                 worker.join(3)
         self.assertEqual(result, ["Hello. How are you?"])
         self.assertEqual(lines, ["Hello.", "How are you?"])
         self.assertTrue(self.api.requests[0]["body"]["stream"])
-        self.assertEqual(processor._history[-1]["content"], result[0])
+        self.assertEqual(self.conv.history[-1]["content"], result[0])
 
     def test_stream_reassembles_fragmented_tools_and_keeps_five_call_cap(self):
         self.api.content_type = "text/event-stream"
@@ -553,14 +605,14 @@ class ProcessorTests(unittest.TestCase):
         self.assertEqual(reply, "According to NPR, it passed.")
         self.assertEqual(heard, ["Let me check the news.", "<news_search>", "<web_search>",
                                  "According to NPR, it passed."])
-        self.assertEqual(processor._history[-1]["content"], reply)
+        self.assertEqual(self.conv.history[-1]["content"], reply)
         self.assertIn("According to NPR", self.api.requests[0]["body"]["messages"][0]["content"])
 
     def test_announcements_can_be_turned_off(self):
         for env, question, expected in (({}, "Who won?", ["Let me look that up.", "Done."]),
                                         ({"WEB_TOOL_ANNOUNCE": "0"}, "Who won?", ["Done."])):
             with self.subTest(env=env):
-                processor._history.clear()
+                self.conv.history.clear()
                 self.queue_messages({"content": None, "tool_calls": [self.tool_call(1)]},
                                     {"content": "Done.\n"})
                 heard = []
@@ -584,7 +636,7 @@ class ProcessorTests(unittest.TestCase):
             result = processor.respond("Hello", on_sentence=lines.append)
         self.assertIn("stream ended before completion", result)
         self.assertEqual(" ".join(lines), result)
-        self.assertEqual(list(processor._history), [])
+        self.assertEqual(list(self.conv.history), [])
 
     def test_stream_cancellation_does_not_commit_or_speak_error(self):
         self.api.content_type = "text/event-stream"
@@ -595,7 +647,7 @@ class ProcessorTests(unittest.TestCase):
                 processor.respond("Hello", on_sentence=lines.append,
                                   check=Mock(side_effect=[None, None, TaskCancelled("interrupted")]))
         self.assertEqual(lines, [])
-        self.assertEqual(list(processor._history), [])
+        self.assertEqual(list(self.conv.history), [])
 
     @staticmethod
     def response_result(text=None, output=None):
@@ -605,10 +657,10 @@ class ProcessorTests(unittest.TestCase):
         ]}
 
     def test_openai_selects_responses_and_other_providers_keep_chat(self):
-        self.assertEqual(processor._api_style('https://api.openai.com/v1'), 'responses')
-        self.assertEqual(processor._api_style('http://localhost:8000/v1'), 'chat_completions')
+        self.assertEqual(llm.api_style('https://api.openai.com/v1'), 'responses')
+        self.assertEqual(llm.api_style('http://localhost:8000/v1'), 'chat_completions')
         with patch.dict(os.environ, {'LLM_API': 'chat_completions'}):
-            self.assertEqual(processor._api_style('https://api.openai.com/v1'), 'chat_completions')
+            self.assertEqual(llm.api_style('https://api.openai.com/v1'), 'chat_completions')
 
     def test_responses_wire_format_with_tools_and_reasoning(self):
         self.api.body = json.dumps(self.response_result('Verified answer.')).encode()
@@ -645,7 +697,7 @@ class ProcessorTests(unittest.TestCase):
         self.assertTrue(all(item['type'] == 'function_call_output' for item in outputs))
         self.assertIn('Tool limit reached', outputs[-1]['output'])
         self.assertEqual(continuation['tool_choice'], 'none')
-        self.assertEqual(len(processor._history), 2)
+        self.assertEqual(len(self.conv.history), 2)
 
     @staticmethod
     def response_events(*events):
@@ -701,7 +753,7 @@ class ProcessorTests(unittest.TestCase):
         self.api.body = json.dumps(result).encode()
         with patch.dict(os.environ, {'LLM_API': 'responses'}):
             self.assertIn('before it was complete', processor.respond('Hello'))
-        self.assertEqual(list(processor._history), [])
+        self.assertEqual(list(self.conv.history), [])
 
     def test_prompt_asks_for_plain_speech_without_sound_tags(self):
         processor.respond("Hello")
@@ -742,13 +794,13 @@ class ProcessorTests(unittest.TestCase):
                     "Sorry, I couldn't generate an answer. The error was: LLM API returned"))
 
     def test_timeout_becomes_a_spoken_error(self):
-        with patch.object(processor, "urlopen", side_effect=TimeoutError):
+        with patch.object(llm, "urlopen", side_effect=TimeoutError):
             self.assertEqual(processor.respond("Hello"),
                              "Sorry, I couldn't generate an answer. The error was: "
                              "LLM API request failed or timed out")
 
     def test_cancellation_is_not_spoken(self):
-        with patch.object(processor, "urlopen", side_effect=TaskCancelled("task interrupted")):
+        with patch.object(llm, "urlopen", side_effect=TaskCancelled("task interrupted")):
             with self.assertRaises(TaskCancelled):
                 processor.respond("Hello")
 
@@ -768,10 +820,6 @@ class ProcessorTests(unittest.TestCase):
             with patch.dict(os.environ, {"DATA_DIR": temp}):
                 from app import server
 
-            class QuietHandler(server.Handler):
-                def log_message(self, *args):
-                    pass
-
             audio = Path(temp) / "reply.wav"
             audio.write_bytes(b"RIFF")
             player = Mock()
@@ -782,23 +830,12 @@ class ProcessorTests(unittest.TestCase):
                  patch.object(server, "OUTPUT_MODE", "cast"), \
                  patch.object(server, "transcribe_audio", return_value="Hello"), \
                  patch.object(server, "synthesize", return_value=audio) as synthesize, \
-                 patch.object(server, "PLAYER", player):
-                http = ThreadingHTTPServer(("127.0.0.1", 0), QuietHandler)
-                thread = threading.Thread(target=http.serve_forever, daemon=True)
-                thread.start()
-                try:
-                    req = Request(f"http://127.0.0.1:{http.server_port}{path}?play=1",
-                                  data=(b"recorded audio" if path == "/turn" else
-                                        json.dumps({"text": "Hello", "play": True}).encode()),
-                                  headers={"Content-Type": "application/json"})
-                    with urlopen(req, timeout=3) as response:
-                        result = json.load(response)
-                finally:
-                    http.shutdown()
-                    http.server_close()
-                    thread.join()
+                 patch.object(server, "PLAYER", player), \
+                 serving(server.Handler) as http:
+                result = post_json(f"{http.url}{path}?play=1", {"text": "Hello", "play": True},
+                                   body=b"recorded audio" if path == "/turn" else None)
             self.assertEqual(result["response"], reply)
-            synthesize.assert_called_once_with(reply, "en", result["task_id"])
+            synthesize.assert_called_once_with(reply, result["task_id"])
             player.play.assert_called_once_with(result["audio_url"], result["task_id"])
             self.assertEqual(store.get(result["task_id"])["status"], "done")
 

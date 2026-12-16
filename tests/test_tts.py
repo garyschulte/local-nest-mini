@@ -31,20 +31,21 @@ class TTSTests(unittest.TestCase):
             output.write_bytes(b"RIFF")
             return {"engine": "Piper / en_US-lessac-medium", "generation_seconds": .1}
         with patch.object(server.FAST_TTS, "synthesize", side_effect=generate) as synthesize:
-            for lang in ("en", "auto", "en-US", None):
+            for _ in range(2):
                 task = self.store.create()
-                output = server.synthesize("Hello [laughter].", lang, task["id"])
+                output = server.synthesize("Hello [laughter].", task["id"])
                 self.assertEqual(synthesize.call_args.args[0], "Hello.")  # tags removed
                 self.assertEqual(output.stat().st_mode & 0o777, 0o644)
                 detail = self.store.get(task["id"])["stages"][0]["detail"]
                 self.assertEqual(detail["engine"], "Piper / en_US-lessac-medium")
 
-    def test_languages_other_than_english_are_refused(self):
-        with patch.object(server.FAST_TTS, "synthesize") as synthesize:
-            for lang in ("ru", "fr", "de-DE"):
-                with self.subTest(lang=lang), self.assertRaisesRegex(ValueError, "Only English"):
-                    server.synthesize("Hello.", lang)
-        synthesize.assert_not_called()
+    def test_requests_may_name_english_but_no_other_language(self):
+        for lang in ("en", "auto", "en-US", "EN", None, ""):
+            with self.subTest(lang=lang):
+                self.assertEqual(server._english(lang), "en")
+        for lang in ("ru", "fr", "de-DE"):
+            with self.subTest(lang=lang), self.assertRaisesRegex(ValueError, "Only English"):
+                server._english(lang)
 
     def test_text_that_is_only_tags_is_refused(self):
         with patch.object(server.FAST_TTS, "synthesize") as synthesize:
@@ -55,10 +56,10 @@ class TTSTests(unittest.TestCase):
     def test_sentence_stream_speaks_each_line_and_skips_tag_only_lines(self):
         lines = iter(["Hello.", "[sigh]", "Goodbye.", None])
         with patch.object(server, "synthesize", return_value=self.root / "speech.wav") as synthesize:
-            result = list(server.synthesize_lines(lambda stop=None: next(lines), "en", None))
+            result = list(server.synthesize_lines(lambda stop=None: next(lines), None))
         self.assertEqual([line for line, path in result], ["Hello.", "Goodbye."])
         self.assertEqual([c.args[:2] for c in synthesize.call_args_list],
-                         [("Hello.", "en"), ("Goodbye.", "en")])
+                         [("Hello.", None), ("Goodbye.", None)])
 
     def test_stt_ready_wav_skips_ffmpeg_and_other_audio_is_converted(self):
         import wave
@@ -92,7 +93,7 @@ class TTSTests(unittest.TestCase):
 
     def test_streamed_sentences_leave_the_pitch_to_later(self):
         with patch.object(server, "synthesize", return_value=self.root / "s.wav") as synthesize:
-            list(server.synthesize_lines(iter(["Hi.", None]).__next__, "en", "task"))
+            list(server.synthesize_lines(iter(["Hi.", None]).__next__, "task"))
         self.assertFalse(synthesize.call_args.kwargs["pitch"])
 
     def test_sound_tags_are_removed_without_touching_speech(self):

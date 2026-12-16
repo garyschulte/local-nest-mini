@@ -54,7 +54,7 @@ class TestPipeline:
                 self.store.finish(task_id, stage, bytes=len(audio))
                 stage = "transcribe"
                 self.store.start(task_id, stage)
-                text = self.transcribe(Path(temp.name), "auto", task_id)
+                text = self.transcribe(Path(temp.name), task_id)
             self.store.check(task_id)
             if not text.strip():
                 raise ValueError("No speech detected. Create a new Test and try again.")
@@ -62,12 +62,11 @@ class TestPipeline:
             stage = "process"
             self.store.start(task_id, stage)
             response = self.respond(text, task_id=task_id)
-            lang = "en"
             self.store.check(task_id)
-            self.store.finish(task_id, stage, response=response, lang=lang)
+            self.store.finish(task_id, stage, response=response)
             stage = "tts"
             self.store.start(task_id, stage)
-            audio_path = self.synthesize(response, lang, task_id)
+            audio_path = self.synthesize(response, task_id)
             self.store.check(task_id)
             self.store.finish(task_id, stage, **self.urls(audio_path))
             self.store.stage(task_id, "output", "waiting")

@@ -1,7 +1,8 @@
 """Shared assistant silence switch, visible to the monitor and S3 processes."""
 
-import os
 from pathlib import Path
+
+from .config import data_dir
 
 
 class AssistantControl:
@@ -19,4 +20,4 @@ class AssistantControl:
             self.marker.unlink(missing_ok=True)
 
 
-CONTROL = AssistantControl(Path(os.environ.get("DATA_DIR", "data")) / "assistant-silenced")
+CONTROL = AssistantControl(data_dir() / "assistant-silenced")

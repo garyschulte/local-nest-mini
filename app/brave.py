@@ -20,11 +20,14 @@ import gzip
 import html
 import http.client
 import json
-import os
 import re
 import ssl
 import threading
 from urllib.parse import urlencode, urlsplit
+
+from . import weather  # the weather skill owns where the speaker is
+from .config import env_bool, env_float, env_int, env_str
+from .log import event
 
 BASE_URL = "https://api.search.brave.com/res/v1"
 OUTPUT_BYTES = 4000  # plain web and news results; more only slows the model down
@@ -37,31 +40,16 @@ class BraveError(RuntimeError):
         self.code = code
 
 
-def _setting(name, default=""):
-    return os.environ.get(name, default).strip()
-
-
-def _flag(name, default):
-    return _setting(name, default).lower() in {"1", "true", "yes", "on"}
-
-
-def _int(name, default, low, high):
-    try:
-        return max(low, min(high, int(_setting(name, str(default)))))
-    except ValueError:
-        return default
-
-
 def context_enabled() -> bool:
-    return _flag("BRAVE_CONTEXT", "1") and not _context_unavailable
+    return env_bool("BRAVE_CONTEXT", True) and not _context_unavailable
 
 
 def news_enabled() -> bool:
-    return _flag("BRAVE_NEWS", "1")
+    return env_bool("BRAVE_NEWS", True)
 
 
 def local_enabled() -> bool:
-    return _flag("BRAVE_LOCAL", "0")
+    return env_bool("BRAVE_LOCAL", False)
 
 
 def _definition(name, description, argument_description):
@@ -175,7 +163,7 @@ def _fetch(url, headers, timeout):
 
 
 def _get(path, params, headers=None):
-    key = _setting("BRAVE_API_KEY")
+    key = env_str("BRAVE_API_KEY")
     if not key:
         raise BraveError("Web search is not configured")
     params = {name: value for name, value in params.items() if value not in (None, "")}
@@ -183,7 +171,7 @@ def _get(path, params, headers=None):
     try:
         status, body = _fetch(url, {"X-Subscription-Token": key, "Accept": "application/json",
                                     "Accept-Encoding": "gzip", **(headers or {})},
-                              float(_setting("BRAVE_TIMEOUT", "8")))
+                              env_float("BRAVE_TIMEOUT", 8.0))
     except (http.client.HTTPException, OSError, EOFError):
         raise BraveError("Brave Search request failed or timed out") from None
     if status >= 400:
@@ -205,7 +193,7 @@ def _get(path, params, headers=None):
 
 
 def _locale():
-    return {"country": _setting("BRAVE_COUNTRY"), "search_lang": _setting("BRAVE_LANGUAGE")}
+    return {"country": env_str("BRAVE_COUNTRY"), "search_lang": env_str("BRAVE_LANGUAGE")}
 
 
 def _text(value) -> str:
@@ -243,7 +231,7 @@ def _no_results():
 # --- Tools -----------------------------------------------------------------
 
 def _plain_web(query):
-    payload = _get("/web/search", {"q": query, "count": _int("BRAVE_RESULTS", 5, 1, 20),
+    payload = _get("/web/search", {"q": query, "count": env_int("BRAVE_RESULTS", 5, 1, 20),
                                    "extra_snippets": "true", "text_decorations": "false",
                                    "safesearch": "moderate", **_locale()})
     results = ((payload.get("web") or {}).get("results") or []) if isinstance(payload, dict) else []
@@ -265,16 +253,16 @@ def web_search(query):
     global _context_unavailable
     if not context_enabled():
         return _plain_web(query)
-    tokens = _int("BRAVE_CONTEXT_TOKENS", 1536, 1024, 32768)
+    tokens = env_int("BRAVE_CONTEXT_TOKENS", 1536, 1024, 32768)
     try:
         payload = _get("/llm/context", {
             "q": query, "maximum_number_of_tokens": tokens,
-            "maximum_number_of_urls": _int("BRAVE_RESULTS", 5, 1, 50),
+            "maximum_number_of_urls": env_int("BRAVE_RESULTS", 5, 1, 50),
             "context_threshold_mode": "balanced", "safesearch": "moderate", **_locale()})
     except BraveError as exc:
         if exc.code in ("OPTION_NOT_IN_PLAN", "API_KEY_NOT_GRANTED", "RESOURCE_NOT_ALLOWED"):
             _context_unavailable = True
-            print(json.dumps({"kind": "brave_context_unavailable", "code": exc.code}), flush=True)
+            event("brave_context_unavailable", code=exc.code)
             return _plain_web(query)
         raise
     grounding = payload.get("grounding") if isinstance(payload, dict) else None
@@ -294,7 +282,7 @@ def web_search(query):
 def news_search(query):
     out = []
     for freshness in ("pw", "pm"):
-        payload = _get("/news/search", {"q": query, "count": _int("BRAVE_RESULTS", 5, 1, 20),
+        payload = _get("/news/search", {"q": query, "count": env_int("BRAVE_RESULTS", 5, 1, 20),
                                         "freshness": freshness, "extra_snippets": "true",
                                         "safesearch": "moderate", **_locale()})
         for item in (payload.get("results") or []) if isinstance(payload, dict) else []:
@@ -383,7 +371,6 @@ _OPEN_WORDS = re.compile(r"\b(?:that are |which are |currently )?open(?: now| ri
 
 
 def local_search(query):
-    from . import weather  # late: the weather skill owns where the speaker is
     try:
         home = weather.home()
     except weather.WeatherError:
@@ -399,8 +386,8 @@ def local_search(query):
         except weather.WeatherError:
             center = None
     what = re.sub(r"\s+", " ", _OPEN_WORDS.sub(" ", what)).strip() or what
-    params = {"q": what, "count": _int("BRAVE_LOCAL_RESULTS", 5, 1, 20),
-              "radius": _int("BRAVE_LOCAL_RADIUS", 25000, 100, 200000),
+    params = {"q": what, "count": env_int("BRAVE_LOCAL_RESULTS", 5, 1, 20),
+              "radius": env_int("BRAVE_LOCAL_RADIUS", 25000, 100, 200000),
               "safesearch": "moderate", **_locale()}
     if center is not None:
         params.update(latitude=f"{center.latitude:.4f}", longitude=f"{center.longitude:.4f}",

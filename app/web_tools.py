@@ -9,9 +9,10 @@ results as the tool's output; the key never reaches the model.
 """
 
 import json
-import os
 
+from .config import env_bool, env_int, env_str
 from . import brave
+from .log import event
 
 MAX_OUTPUT_BYTES = 16000
 # Spoken by the speaker, not the model, while the first search runs, so the
@@ -26,10 +27,10 @@ _NUMBERS = {1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "
 
 def provider():
     """"brave", or None when web search is off or has no key."""
-    choice = os.environ.get("WEB_SEARCH", "auto").strip().lower()
+    choice = env_str("WEB_SEARCH", "auto").lower()
     if choice in ("off", "none", "0", "false", "no"):
         return None
-    return "brave" if os.environ.get("BRAVE_API_KEY", "").strip() else None
+    return "brave" if env_str("BRAVE_API_KEY") else None
 
 
 def available() -> bool:
@@ -43,15 +44,12 @@ def definitions() -> list:
 
 def max_calls() -> int:
     """Tool calls allowed per answer: WEB_TOOL_CALLS, else 2."""
-    try:
-        return max(1, int(os.environ["WEB_TOOL_CALLS"]))
-    except (KeyError, ValueError):
-        return 2
+    return env_int("WEB_TOOL_CALLS", 2, low=1)
 
 
 def announcement(name) -> str:
     """What the speaker says when the model starts a search; "" when off."""
-    if os.environ.get("WEB_TOOL_ANNOUNCE", "1").strip().lower() in {"0", "false", "no", "off"}:
+    if not env_bool("WEB_TOOL_ANNOUNCE", True):
         return ""
     return ANNOUNCEMENTS.get(name, ANNOUNCEMENTS["web_search"])
 
@@ -68,8 +66,8 @@ def execute(name: str, arguments: str) -> str:
         output = brave.execute(name, json.loads(arguments))
     except (ValueError, TypeError, RuntimeError) as exc:
         output = json.dumps({"error": str(exc)}, ensure_ascii=False)
-    print(json.dumps({"kind": "web_tool", "provider": provider(), "tool": name,
-                      "chars": len(output), "error": output.startswith('{"error"')}), flush=True)
+    event("web_tool", provider=provider(), tool=name, chars=len(output),
+          error=output.startswith('{"error"'))
     encoded = output.encode("utf-8")
     if len(encoded) > MAX_OUTPUT_BYTES:
         return encoded[:MAX_OUTPUT_BYTES].decode("utf-8", errors="ignore") + "\n[Tool result truncated.]"

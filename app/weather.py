@@ -19,24 +19,25 @@ out in words, which the speech models read reliably.
 
 from datetime import date, datetime, timedelta
 import json
-import os
 import re
 import threading
 import time
 import urllib.parse
 import urllib.request
 
-from . import skills
-from .timers import _words
+from .config import env_float, env_str
+from . import skills, speech
+from .clock import say_time
+from .log import failure
 
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search"
-LOCATION = os.environ.get("WEATHER_LOCATION", "").strip()
-LATITUDE = os.environ.get("WEATHER_LATITUDE", "").strip()
-LONGITUDE = os.environ.get("WEATHER_LONGITUDE", "").strip()
-UNITS = os.environ.get("WEATHER_UNITS", "").strip().lower()
-TIMEOUT = float(os.environ.get("WEATHER_TIMEOUT", "6"))
-CACHE_SECONDS = float(os.environ.get("WEATHER_CACHE_MINUTES", "10")) * 60
+LOCATION = env_str("WEATHER_LOCATION")
+LATITUDE = env_str("WEATHER_LATITUDE")
+LONGITUDE = env_str("WEATHER_LONGITUDE")
+UNITS = env_str("WEATHER_UNITS").lower()
+TIMEOUT = env_float("WEATHER_TIMEOUT", 6.0)
+CACHE_SECONDS = env_float("WEATHER_CACHE_MINUTES", 10.0) * 60
 
 NOT_SET_UP = ("I don't know where you are. Set WEATHER_LOCATION in the settings to your town, "
               "or ask about a place, like what's the weather in Paris.")
@@ -142,6 +143,11 @@ def geocode(name):
     return found
 
 
+def configured():
+    """Whether the settings name a home location (WEATHER_LOCATION or WEATHER_LATITUDE)."""
+    return bool(LOCATION or LATITUDE)
+
+
 def home():
     """Where the speaker is, from the settings, or None if they don't say."""
     if LATITUDE and LONGITUDE:
@@ -189,7 +195,7 @@ def forecast(place, use_fahrenheit, now=None):
 
 def say_degrees(value) -> str:
     number = int(round(float(value)))
-    return f"minus {_words(-number)}" if number < 0 else _words(number)
+    return f"minus {speech.words(-number)}" if number < 0 else speech.words(number)
 
 
 def _degrees(value) -> str:
@@ -219,7 +225,7 @@ def _label(index, day):
 
 def _a_percent(chance) -> str:
     """"a forty percent", "an eighty percent"."""
-    words = _words(int(round(chance)))
+    words = speech.words(int(round(chance)))
     return f"{'an' if words.startswith(('eight', 'eleven')) else 'a'} {words} percent"
 
 
@@ -359,7 +365,7 @@ def _lookup(match):
             place = here
         return place, forecast(place, fahrenheit(here or place)), here
     except WeatherError as exc:
-        print(json.dumps({"kind": "weather_failed", "error": str(exc)[-300:]}), flush=True)
+        failure("weather_failed", exc, limit=300)
         return UNREACHABLE
 
 
@@ -374,7 +380,7 @@ def _when_text(match):
     return " ".join(value for value in (match.groupdict().get(key) for key in ("w0", "w1", "w2")) if value)
 
 
-@skills.skill("weather", _GENERAL, log=False)
+@skills.skill("weather", _GENERAL, log=False, priority=skills.WEATHER)
 def _weather(match, text):
     found = _lookup(match)
     if isinstance(found, str):
@@ -394,7 +400,7 @@ def _weather(match, text):
         describe_day(index, _day(data, index), tonight=tonight) for index, tonight in days)
 
 
-@skills.skill("weather_rain", _RAIN, log=False)
+@skills.skill("weather_rain", _RAIN, log=False, priority=skills.WEATHER)
 def _rain(match, text):
     found = _lookup(match)
     if isinstance(found, str):
@@ -407,7 +413,7 @@ def _rain(match, text):
                                           for index, _tonight in days)
 
 
-@skills.skill("weather_raining", _RAINING, log=False)
+@skills.skill("weather_raining", _RAINING, log=False, priority=skills.WEATHER)
 def _raining(match, text):
     found = _lookup(match)
     if isinstance(found, str):
@@ -427,7 +433,7 @@ def _raining(match, text):
     return _intro(place, here) + reply
 
 
-@skills.skill("weather_temperature", _TEMPERATURE, log=False)
+@skills.skill("weather_temperature", _TEMPERATURE, log=False, priority=skills.WEATHER)
 def _temperature(match, text):
     found = _lookup(match)
     if isinstance(found, str):
@@ -498,7 +504,6 @@ def _hours(data, kind):
 
 def _at(moment, now):
     """"around four o'clock in the afternoon", "tomorrow around ...", "on Saturday around ..."."""
-    from .clock import say_time  # late: clock registers its own skills
     days = (moment.date() - now.date()).days
     day = "" if days == 0 else "tomorrow " if days == 1 else f"on {moment:%A} "
     return f"{day}around {say_time(moment)}"
@@ -570,7 +575,7 @@ def _kind(match):
     return "snow" if "snow" in said else "rain"
 
 
-@skills.skill("weather_until", _UNTIL, log=False)
+@skills.skill("weather_until", _UNTIL, log=False, priority=skills.WEATHER)
 def _until(match, text):
     found = _lookup(match)
     if isinstance(found, str):
@@ -582,7 +587,7 @@ def _until(match, text):
         return UNREACHABLE
 
 
-@skills.skill("weather_start", _START, log=False)
+@skills.skill("weather_start", _START, log=False, priority=skills.WEATHER)
 def _start(match, text):
     found = _lookup(match)
     if isinstance(found, str):
@@ -607,7 +612,7 @@ def _hour_phrase(moment):
         return "noon"
     part = ("in the morning" if hour < 12 else "in the afternoon" if hour < 18
             else "in the evening" if hour < 22 else "at night")
-    return f"{_words(hour % 12)} {part}"
+    return f"{speech.words(hour % 12)} {part}"
 
 
 def _window(when, now):
@@ -684,7 +689,7 @@ _HOURLY = (r"(?:(?:(?:what's|what is|give me|tell me|read me|get me|what does) )
            r"|(?:the )?(?:weather|forecast) (?:hour by hour|by the hour))") + _SUFFIX
 
 
-@skills.skill("weather_hourly", _HOURLY, log=False)
+@skills.skill("weather_hourly", _HOURLY, log=False, priority=skills.WEATHER)
 def _hourly(match, text):
     found = _lookup(match)
     if isinstance(found, str):

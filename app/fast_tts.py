@@ -4,21 +4,20 @@ import json
 import os
 from pathlib import Path
 import queue
-import re
 import subprocess
 import threading
 import time
 
+from .config import env_str
+from .piper_names import DEFAULT_PIPER_VOICE, piper_name
 from .tasks import TaskCancelled
 
 
-
-
 def piper_voice():
-    """PIPER_VOICE, spelled as its files are (en_US-..., however it was capitalised)."""
-    name = os.environ.get("PIPER_VOICE", "").strip() or "en_GB-alba-medium"
-    match = re.fullmatch(r"([A-Za-z]{2,3})_([A-Za-z]{2})-(.+)", name)
-    return f"{match[1].lower()}_{match[2].upper()}-{match[3]}" if match else name
+    """PIPER_VOICE, spelled as its files are (en_US-..., however it was capitalised).
+
+    The one place in app/ that names the speaking voice."""
+    return piper_name(env_str("PIPER_VOICE") or DEFAULT_PIPER_VOICE)
 
 
 class FastTTS:

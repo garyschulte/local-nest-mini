@@ -104,46 +104,6 @@ class S3TransportTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body, b"")
         self.assertEqual(trailers[b"grpc-status"], b"0")
 
-    async def test_live_cast_uploads_before_quiet_native_close(self):
-        quiet = _frame(_field(1, b"quiet"))
-        template = Path(self.temp.name) / "quiet.bin"
-        template.write_bytes(quiet)
-        first_chunk, committed = asyncio.Event(), asyncio.Event()
-
-        async def capture(reader, writer):
-            try:
-                await reader.readuntil(b"\r\n\r\n")
-                size = int(await reader.readline(), 16)
-                self.assertEqual(await reader.readexactly(size + 2), b"\x01\x00" * 32 + b"\r\n")
-                first_chunk.set()
-                self.assertEqual(await reader.readexactly(5), b"0\r\n\r\n")
-                committed.set()
-            finally:
-                writer.close()
-
-        async with await asyncio.start_server(capture, "127.0.0.1", 0) as upstream:
-            port = upstream.sockets[0].getsockname()[1]
-            with patch.object(s3_server, "voice_live_enabled", return_value=True), \
-                 patch.object(s3_server, "SILENCE", 5), \
-                 patch.object(s3_server, "ENDPOINT_INTERVAL", .01), \
-                 patch.object(s3_server, "ASSISTANT_URL", f"http://127.0.0.1:{port}"), \
-                 patch.object(s3_server, "NO_SPEECH_TEMPLATE", template), \
-                 patch.object(s3_server.endpoint, "decode_pcm", return_value=b"\x01\x00" * 32), \
-                 patch.object(s3_server, "_run_query") as native:
-                request = (_frame(_field(1, b"assistant")) + self.wake +
-                           _frame(_field(293101, _field(1, b"fLaC" + bytes(16)))))
-                self.client.send_data(1, request)
-                self.writer.write(self.client.data_to_send())
-                await asyncio.wait_for(first_chunk.wait(), 2)
-                self.assertFalse(committed.is_set())
-                self.client.send_data(1, _frame(_field(3, 1)))
-                self.writer.write(self.client.data_to_send())
-                body, trailers = await self.read_response()
-                await asyncio.wait_for(committed.wait(), 2)
-                self.assertTrue(body.endswith(quiet))
-                self.assertEqual(trailers[b"grpc-status"], b"0")
-                native.assert_not_called()
-
     async def test_settings_reply_is_served_from_local_capture(self):
         request = _frame(_field(1, b"assistant-settings")) + _frame(_field(3, 1))
         reply = _frame(_field(119658398, _field(2, b""))) + _frame(_field(1, 1))

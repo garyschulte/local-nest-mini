@@ -11,8 +11,7 @@ spelled out in words, which the speech models read reliably.
 
 from datetime import datetime
 
-from . import skills
-from .timers import _words
+from . import skills, speech
 
 _ORDINALS = {1: "first", 2: "second", 3: "third", 4: "fourth", 5: "fifth", 6: "sixth",
              7: "seventh", 8: "eighth", 9: "ninth", 10: "tenth", 11: "eleventh",
@@ -29,14 +28,14 @@ def ordinal(day: int) -> str:
     if day in _ORDINALS:
         return _ORDINALS[day]
     tens, ones = divmod(day, 10)
-    return f"{_words(tens * 10)} {_ORDINALS[ones]}"
+    return f"{speech.words(tens * 10)} {_ORDINALS[ones]}"
 
 
 def say_year(year: int) -> str:
     if 2000 <= year < 2010:
-        return "two thousand" + (f" {_words(year - 2000)}" if year > 2000 else "")
+        return "two thousand" + (f" {speech.words(year - 2000)}" if year > 2000 else "")
     high, low = divmod(year, 100)
-    return f"{_words(high)} {_words(low) if low >= 10 else f'oh {_words(low)}' if low else 'hundred'}"
+    return f"{speech.words(high)} {speech.words(low) if low >= 10 else f'oh {speech.words(low)}' if low else 'hundred'}"
 
 
 def say_time(moment) -> str:
@@ -45,13 +44,13 @@ def say_time(moment) -> str:
         return "midnight"
     if minute == 0 and hour == 12:
         return "twelve noon"
-    clock = _words(hour % 12 or 12)
+    clock = speech.words(hour % 12 or 12)
     if minute == 0:
         clock += " o'clock"
     elif minute < 10:
-        clock += f" oh {_words(minute)}"
+        clock += f" oh {speech.words(minute)}"
     else:
-        clock += f" {_words(minute)}"
+        clock += f" {speech.words(minute)}"
     if hour < 12:
         part = "in the morning"
     elif hour < 18:
@@ -75,21 +74,23 @@ _DATE = (r"what('s| is) (the date|today's date|the date today|today)( today)?"
          r"|(tell me )?today's date|what date is (it|today)")
 
 
-@skills.skill("time", _TIME, log=False)
+@skills.skill("time", _TIME, log=False, priority=skills.INFO)
 def _time(match, text):
     return f"It's {say_time(now())}."
 
 
-@skills.skill("date", _DATE, log=False)
+@skills.skill("date", _DATE, log=False, priority=skills.INFO)
 def _date(match, text):
     return f"Today is {say_date(now())}."
 
 
-@skills.skill("year", r"what year is it( now)?|what('s| is) the (current )?year", log=False)
+@skills.skill("year", r"what year is it( now)?|what('s| is) the (current )?year", log=False,
+              priority=skills.INFO)
 def _year(match, text):
     return f"It's {say_year(now().year)}."
 
 
-@skills.skill("month", r"what month is it( now)?|what('s| is) the (current )?month", log=False)
+@skills.skill("month", r"what month is it( now)?|what('s| is) the (current )?month", log=False,
+              priority=skills.INFO)
 def _month(match, text):
     return f"It's {now():%B}."

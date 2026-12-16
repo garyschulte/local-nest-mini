@@ -2,15 +2,15 @@
 
 from datetime import datetime
 import gzip
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 import os
-import threading
 import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from app import brave, weather, web_tools
+from tests.support import serving
 
 
 class FakeBrave(BaseHTTPRequestHandler):
@@ -26,9 +26,6 @@ class FakeBrave(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(json.dumps(body).encode())
 
-    def log_message(self, *args):
-        pass
-
 
 def search(name, query="anything"):
     return web_tools.execute(name, json.dumps({"query": query}))
@@ -37,15 +34,7 @@ def search(name, query="anything"):
 class BraveTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.api = ThreadingHTTPServer(("127.0.0.1", 0), FakeBrave)
-        cls.thread = threading.Thread(target=cls.api.serve_forever, daemon=True)
-        cls.thread.start()
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.api.shutdown()
-        cls.api.server_close()
-        cls.thread.join()
+        cls.api = cls.enterClassContext(serving(FakeBrave))
 
     def setUp(self):
         self.api.requests = []
@@ -54,7 +43,7 @@ class BraveTests(unittest.TestCase):
         for p in (patch.dict(os.environ, {"BRAVE_API_KEY": "brave-key",
                                           "WEB_SEARCH": "auto", "BRAVE_LOCAL": "0", "BRAVE_NEWS": "1",
                                           "BRAVE_CONTEXT": "1"}),
-                  patch.object(brave, "BASE_URL", f"http://127.0.0.1:{self.api.server_port}/res/v1"),
+                  patch.object(brave, "BASE_URL", f"{self.api.url}/res/v1"),
                   patch("builtins.print")):
             p.start()
             self.addCleanup(p.stop)
@@ -253,21 +242,13 @@ class KeepAlive(BaseHTTPRequestHandler):
         if self.server.drop_after_reply:
             self.close_connection = True  # an idle keep-alive the server drops
 
-    def log_message(self, *args):
-        pass
-
 
 class ConnectionReuseTests(unittest.TestCase):
     def setUp(self):
-        self.api = ThreadingHTTPServer(("127.0.0.1", 0), KeepAlive)
+        self.api = self.enterContext(serving(KeepAlive))
         self.api.peers, self.api.drop_after_reply = [], False
-        thread = threading.Thread(target=self.api.serve_forever, daemon=True)
-        thread.start()
-        self.addCleanup(thread.join)
-        self.addCleanup(self.api.server_close)
-        self.addCleanup(self.api.shutdown)
         for p in (patch.dict(os.environ, {"BRAVE_API_KEY": "brave-key"}),
-                  patch.object(brave, "BASE_URL", f"http://127.0.0.1:{self.api.server_port}/res/v1"),
+                  patch.object(brave, "BASE_URL", f"{self.api.url}/res/v1"),
                   patch.object(brave, "_connection", None)):
             p.start()
             self.addCleanup(p.stop)

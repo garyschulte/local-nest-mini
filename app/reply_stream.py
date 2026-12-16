@@ -30,8 +30,8 @@ def join_wavs(paths, output):
 
 
 class ReplyStream:
-    def __init__(self, owner, task_id, text, lang, *, speaker=None, cast=True):
-        self.owner, self.task_id, self.text, self.lang = owner, task_id, text, lang
+    def __init__(self, owner, task_id, text, *, speaker=None, cast=True):
+        self.owner, self.task_id, self.text = owner, task_id, text
         self.speaker, self.cast = speaker, cast
         self.lines = queue.Queue(maxsize=16)
         self.audio = queue.Queue(maxsize=4)
@@ -110,10 +110,10 @@ class ReplyStream:
                 return None if line is END or line is STOP else line
 
             texts, paths = [], []
-            for text, path in self.owner.synthesize(next_line, self.lang, self.task_id):
+            for text, path in self.owner.synthesize(next_line, self.task_id):
                 self.check()
                 count += 1
-                part = {"response": text, "lang": self.lang, "sentence": count,
+                part = {"response": text, "lang": "en", "sentence": count,
                         "audio_seconds": self.owner.duration(path, self.task_id),
                         **self.owner.urls(path)}
                 if not math.isfinite(part["audio_seconds"]) or part["audio_seconds"] <= 0:
@@ -137,7 +137,7 @@ class ReplyStream:
                 # No Cast: the whole reply is one native clip.
                 path = paths[0] if len(paths) == 1 else join_wavs(
                     paths, paths[0].with_name(paths[0].stem + "-all.wav"))
-                self._first({"response": " ".join(texts), "lang": self.lang, "sentence": 1,
+                self._first({"response": " ".join(texts), "lang": "en", "sentence": 1,
                              "audio_seconds": metrics["audio_seconds"], **self.owner.urls(path)}, path)
                 metrics["first_chunk_seconds"] = time.monotonic() - started
             self._update_peaks(metrics)
@@ -233,11 +233,9 @@ class ReplyStreams:
         self.lock = threading.Lock()
         self.jobs = {}
 
-    def start(self, task_id, text, lang, *, speaker=None, cast=True):
+    def start(self, task_id, text, *, speaker=None, cast=True):
         if not text.strip():
             raise ValueError("input must not be empty")
-        if lang not in {"en", "auto"}:
-            raise ValueError("Only English is supported")
         with self.lock:
             if task_id in self.jobs:
                 raise ValueError("A streaming reply already exists for this task")
@@ -245,7 +243,7 @@ class ReplyStreams:
             for old in self.jobs.values():
                 self.store.cancel(old.task_id)
                 old.stopped.set()
-            job = ReplyStream(self, task_id, text, lang, speaker=speaker, cast=cast)
+            job = ReplyStream(self, task_id, text, speaker=speaker, cast=cast)
             self.jobs[task_id] = job
         job.start()
         try:

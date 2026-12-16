@@ -7,22 +7,22 @@ other speaker, by IP address or by name, each with its own connection.
 
 import ipaddress
 import json
-import os
 import threading
 import time
 import urllib.request
 import uuid
 
+from .config import env_bool, env_float, env_str
 from .tasks import TASKS, TaskCancelled
 
-CAST_NAME = os.environ.get("CAST_NAME", "Office speaker")
-ENABLED = os.environ.get("PLAYER_ENABLED", "0").lower() in {"1", "true", "yes"}
-TIMEOUT = float(os.environ.get("CAST_TIMEOUT", "10"))
-DISCOVERY_TIMEOUT = float(os.environ.get("CAST_DISCOVERY_TIMEOUT", "3"))
-CONNECT_TIMEOUT = float(os.environ.get("CAST_CONNECT_TIMEOUT", "3"))
+CAST_NAME = env_str("CAST_NAME", "Office speaker")
+ENABLED = env_bool("PLAYER_ENABLED", False)
+TIMEOUT = env_float("CAST_TIMEOUT", 10.0)
+DISCOVERY_TIMEOUT = env_float("CAST_DISCOVERY_TIMEOUT", 3.0)
+CONNECT_TIMEOUT = env_float("CAST_CONNECT_TIMEOUT", 3.0)
 # Speakers reached by IP: no mDNS needed, which matters on networks where
 # multicast does not cross into containers or between Wi-Fi bands.
-CAST_HOSTS = [host.strip() for host in os.environ.get("CAST_HOSTS", "").split(",") if host.strip()]
+CAST_HOSTS = [host.strip() for host in env_str("CAST_HOSTS").split(",") if host.strip()]
 CAST_PORT = 8009
 
 
@@ -91,21 +91,21 @@ class _Player:
         except Exception:
             pass
 
-    def play(self, url: str, task_id: str | None = None, *, wait=False, duration=None, live=False,
+    def play(self, url: str, task_id: str | None = None, *, wait=False, duration=None,
              stop_on_pause=False):
         if not ENABLED:
             return {"played": False, "reason": "player disabled"}
         with self._lock:
             TASKS.check(task_id)
             try:
-                result = self._play_locked(url, task_id, live=live)
+                result = self._play_locked(url, task_id)
             except TaskCancelled:
                 self.close()
                 raise
             except Exception:
                 self.close()
                 TASKS.check(task_id)
-                result = self._play_locked(url, task_id, live=live)
+                result = self._play_locked(url, task_id)
             if wait and result.get("played"):
                 try:
                     self._wait_finished(url, task_id, duration, stop_on_pause=stop_on_pause)
@@ -143,13 +143,10 @@ class _Player:
         except Exception:
             pass
 
-    def _play_locked(self, url: str, task_id: str | None = None, *, live=False):
+    def _play_locked(self, url: str, task_id: str | None = None):
         cast = self._connect()
         media = cast.media_controller
-        if live:
-            media.play_media(url, "audio/mpeg", stream_type="LIVE")
-        else:
-            media.play_media(url, "audio/wav")
+        media.play_media(url, "audio/wav")
         state = "UNKNOWN"
         for _ in range(int(TIMEOUT / 0.25)):
             time.sleep(0.25)

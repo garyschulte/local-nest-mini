@@ -15,11 +15,10 @@ import resource
 import sys
 import time
 
-
-def piper_name(name):
-    """en_US-lessac-medium however it was capitalised (EN_US-..., en_us-...)."""
-    match = re.fullmatch(r"([A-Za-z]{2,3})_([A-Za-z]{2})-(.+)", name)
-    return f"{match[1].lower()}_{match[2].upper()}-{match[3]}" if match else name
+# Run with -I in its own venv: the app package is not importable and the
+# script's directory is not on sys.path, so load piper_names.py beside it.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from piper_names import DEFAULT_PIPER_VOICE, piper_name  # noqa: E402
 
 
 def main():
@@ -50,7 +49,7 @@ def main():
         import soundfile as sf
         from piper import PiperVoice
 
-        default_voice = piper_name(os.environ.get("PIPER_VOICE", "").strip() or "en_GB-alba-medium")
+        default_voice = piper_name(os.environ.get("PIPER_VOICE", "").strip() or DEFAULT_PIPER_VOICE)
         files = piper_files(default_voice)
         if files is None:
             send({"ready": False, "error": f"Piper voice {default_voice!r} is not installed in {assets}"})

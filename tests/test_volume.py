@@ -7,6 +7,8 @@ with tempfile.TemporaryDirectory() as import_dir:
     with patch.dict(os.environ, {"DATA_DIR": import_dir}):
         from app import player, processor, skills, volume
 
+from tests.support import isolated_skills
+
 
 class LevelTests(unittest.TestCase):
     def test_spoken_levels(self):
@@ -101,17 +103,17 @@ class VolumeSkillTests(unittest.TestCase):
 class SpeakerContextTests(unittest.TestCase):
     def test_skills_see_the_speaker_only_during_the_command(self):
         seen = []
+        self.enterContext(isolated_skills())
         skills.register("probe_speaker", r"probe", lambda m, t: seen.append(skills.current_speaker()) or "ok")
-        self.addCleanup(lambda: skills._SKILLS.pop())
         skills.handle("probe", "192.0.2.10")
         self.assertEqual(seen, ["192.0.2.10"])
         self.assertIsNone(skills.current_speaker())
 
     def test_respond_passes_the_turns_speaker_to_skills(self):
         seen = []
-        skills._SKILLS.insert(0, ("probe_speaker", __import__("re").compile("probe"),
-                                  lambda m, t: seen.append(skills.current_speaker()) or "ok", False))
-        self.addCleanup(lambda: skills._SKILLS.pop(0))
+        self.enterContext(isolated_skills())
+        skills.register("probe_speaker", r"probe", lambda m, t: seen.append(skills.current_speaker()) or "ok",
+                        priority=skills.CONVERSATION - 1)
         processor.remember_speaker("task-1", "192.0.2.11")
         processor.respond("probe", task_id="task-1")
         processor.respond("probe", task_id="task-2")
@@ -119,9 +121,8 @@ class SpeakerContextTests(unittest.TestCase):
 
 
     def test_skill_replies_are_marked_for_the_skill_voice(self):
-        skills._SKILLS.insert(0, ("probe_voice", __import__("re").compile("probe"),
-                                  lambda m, t: "ok", False))
-        self.addCleanup(lambda: skills._SKILLS.pop(0))
+        self.enterContext(isolated_skills())
+        skills.register("probe_voice", r"probe", lambda m, t: "ok", priority=skills.CONVERSATION - 1)
         processor.respond("probe", task_id="voice-task")
         with patch.object(skills, "VOICE", "marius"):
             self.assertEqual(skills.voice_for("voice-task"), "marius")

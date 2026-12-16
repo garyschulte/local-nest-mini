@@ -139,13 +139,13 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual([task["id"] for task in first["tasks"] + second["tasks"]],
                          [f"history-{i:02}" for i in reversed(range(27))])
 
-    def test_replies_are_spoken_in_english(self):
-        self.ready("Hello")
-        self.assertEqual(self.synthesize.call_args.args[1], "en")
+    def test_replies_are_spoken(self):
+        task_id = self.ready("Hello")
+        self.assertEqual(self.synthesize.call_args.args[1:], (task_id,))
 
     def test_generation_failure_produces_playable_error(self):
         self.tests.respond = respond
-        with patch("app.processor.urlopen", side_effect=TimeoutError), \
+        with patch("app.llm.urlopen", side_effect=TimeoutError), \
              patch.dict("os.environ", {"LLM_BASE_URL": "http://localhost:8000/v1", "LLM_MODEL": "test"}):
             task_id = self.ready("Hello")
         task = self.store.get(task_id)
@@ -153,7 +153,7 @@ class MonitorTests(unittest.TestCase):
                  "LLM API request failed or timed out")
         self.assertEqual(task["stages"][2]["detail"]["response"], reply)
         self.assertIsNone(task["error"])
-        self.synthesize.assert_called_once_with(reply, "en", task_id)
+        self.synthesize.assert_called_once_with(reply, task_id)
         self.assertEqual(self.request(f"/api/tests/{task_id}/audio")[0], 200)
         self.request(f"/api/tests/{task_id}/cast", b"")
         self.wait_for(task_id, "done")

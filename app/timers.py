@@ -25,7 +25,6 @@ proxy), so by default every speaker in CAST_HOSTS rings.
 """
 
 import json
-import os
 import re
 import subprocess
 import threading
@@ -35,16 +34,19 @@ import wave
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from .config import env_float, env_str
 from . import player, skills
+from .log import event, failure
+from .speech import count, digits, join_list, say_duration
 from .tasks import TASKS, TaskCancelled
 
-TIMER_ALARM_SECONDS = float(os.environ.get("TIMER_ALARM_SECONDS", "120"))
-REMINDER_ALARM_SECONDS = float(os.environ.get("REMINDER_ALARM_SECONDS", "30"))
-TIMER_GRACE_SECONDS = float(os.environ.get("TIMER_GRACE_SECONDS", "300"))
+TIMER_ALARM_SECONDS = env_float("TIMER_ALARM_SECONDS", 120.0)
+REMINDER_ALARM_SECONDS = env_float("REMINDER_ALARM_SECONDS", 30.0)
+TIMER_GRACE_SECONDS = env_float("TIMER_GRACE_SECONDS", 300.0)
 # "origin" rings the speaker that set the timer, or every CAST_HOSTS speaker
 # when that is unknown; "all" always rings every one; "default" only the first;
 # or a comma separated list of addresses or Cast names.
-TIMER_SPEAKERS = os.environ.get("TIMER_SPEAKERS", "origin").strip()
+TIMER_SPEAKERS = env_str("TIMER_SPEAKERS", "origin")
 MAX_SECONDS = 24 * 3600
 PENDING_SECONDS = 60  # how long "For how long?" waits for an answer
 # The wake word silences a ringing alarm before the user finishes saying
@@ -54,17 +56,8 @@ JUST_SILENCED_SECONDS = 30
 SAMPLE_RATE = 24000
 
 
-def log(kind, **fields):
-    print(json.dumps({"kind": kind, **fields}), flush=True)
-
-
 # --- Spoken numbers and durations -----------------------------------------
 
-_SMALL = {word: value for value, word in enumerate(
-    "zero one two three four five six seven eight nine ten eleven twelve thirteen "
-    "fourteen fifteen sixteen seventeen eighteen nineteen".split())}
-_TENS = {word: (index + 2) * 10 for index, word in enumerate(
-    "twenty thirty forty fifty sixty seventy eighty ninety".split())}
 _UNITS = {"second": 1, "seconds": 1, "sec": 1, "secs": 1,
           "minute": 60, "minutes": 60, "min": 60, "mins": 60,
           "hour": 3600, "hours": 3600, "hr": 3600, "hrs": 3600}
@@ -72,20 +65,10 @@ _UNIT = "|".join(sorted(_UNITS, key=len, reverse=True))
 _NUMBER = r"\d+(?:\.\d+)?"
 
 
-def _digits(text: str) -> str:
-    """Rewrite number words as digits: "twenty five" -> "25"."""
-    tens = "|".join(_TENS)
-    small = "|".join(sorted(_SMALL, key=len, reverse=True))
-    text = re.sub(rf"\b({tens}) ({'|'.join(list(_SMALL)[1:10])})\b",
-                  lambda m: str(_TENS[m.group(1)] + _SMALL[m.group(2)]), text)
-    text = re.sub(rf"\b({tens})\b", lambda m: str(_TENS[m.group(1)]), text)
-    return re.sub(rf"\b({small})\b", lambda m: str(_SMALL[m.group(1)]), text)
-
-
 def parse_duration(text: str):
     """Seconds for phrases like "30 minutes", "an hour and a half", "1 hour 15 minutes"."""
     text = f" {(text or '').lower().replace('-', ' ')} "
-    text = re.sub(r"\s+", " ", _digits(text))
+    text = re.sub(r"\s+", " ", digits(text))
     text = re.sub(r" (?:half an|half a|a half|half) hour ", " 30 minutes ", text)
     text = re.sub(r" (?:half a|a half) minute ", " 30 seconds ", text)
     # "2 and a half hours" / "an hour and a half"
@@ -102,28 +85,6 @@ def parse_duration(text: str):
     total = sum(float(number) * _UNITS[unit]
                 for number, unit in re.findall(rf"({_NUMBER}) ({_UNIT})", text))
     return total if 0 < total <= MAX_SECONDS else None
-
-
-def _words(number: int) -> str:
-    if number < 20:
-        return list(_SMALL)[number]
-    if number < 100:
-        tens, ones = divmod(number, 10)
-        word = list(_TENS)[tens - 2]
-        return word if not ones else f"{word} {list(_SMALL)[ones]}"
-    hundreds, rest = divmod(number, 100)
-    word = f"{_words(hundreds)} hundred"
-    return word if not rest else f"{word} {_words(rest)}"
-
-
-def say_duration(seconds: float) -> str:
-    """Durations in words, which the speech models read reliably."""
-    seconds = max(1, int(round(seconds)))
-    hours, rest = divmod(seconds, 3600)
-    minutes, secs = divmod(rest, 60)
-    parts = [f"{_words(value)} {unit}{'' if value == 1 else 's'}"
-             for value, unit in ((hours, "hour"), (minutes, "minute"), (secs, "second")) if value]
-    return parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
 
 
 def say_remaining(seconds: float) -> str:
@@ -191,13 +152,13 @@ class Timers:
         try:
             stored = [Timer(**item) for item in json.loads(self.path.read_text())]
         except (OSError, ValueError, TypeError) as exc:
-            log("timers_load_failed", error=str(exc))
+            event("timers_load_failed", error=str(exc))
             return
         now = self.clock()
         with self._cond:
             for timer in stored:
                 if timer.deadline < now - TIMER_GRACE_SECONDS:
-                    log("timer_dropped", name=timer.name, overdue=round(now - timer.deadline))
+                    event("timer_dropped", name=timer.name, overdue=round(now - timer.deadline))
                 else:
                     self._timers.append(timer)
             self._save()
@@ -210,7 +171,7 @@ class Timers:
             temporary.write_text(json.dumps([asdict(timer) for timer in self._timers], indent=1))
             temporary.replace(self.path)
         except OSError as exc:
-            log("timers_save_failed", error=str(exc))
+            event("timers_save_failed", error=str(exc))
 
     # Changes
     def add(self, seconds, name="", kind="timer", speaker="") -> Timer:
@@ -221,7 +182,7 @@ class Timers:
             self._pending = None
             self._save()
             self._cond.notify_all()
-        log("timer_set", type=kind, name=timer.name, seconds=timer.seconds)
+        event("timer_set", type=kind, name=timer.name, seconds=timer.seconds)
         return timer
 
     def active(self) -> list:
@@ -268,7 +229,7 @@ class Timers:
         for task_id in tasks:
             TASKS.cancel(task_id)
         if tasks:
-            log("alarm_silenced", count=len(tasks))
+            event("alarm_silenced", count=len(tasks))
         return len(tasks)
 
     def just_silenced(self) -> bool:
@@ -321,7 +282,7 @@ class Timers:
         with self._cond:
             self._ringing[task_id] = timer
         files = []
-        log("alarm_ringing", name=timer.name, type=timer.kind)
+        event("alarm_ringing", name=timer.name, type=timer.kind)
         try:
             TASKS.start(task_id, "tts", text=timer.alert_text())
             speech = self.synthesize(timer.alert_text(), task_id)
@@ -346,7 +307,7 @@ class Timers:
         except TaskCancelled:
             pass
         except Exception as exc:
-            log("alarm_failed", name=timer.name, error=str(exc)[-500:])
+            failure("alarm_failed", exc, name=timer.name)
             TASKS.fail(task_id, "output", str(exc))
         finally:
             with self._cond:
@@ -362,7 +323,7 @@ class Timers:
         except TaskCancelled:
             pass
         except Exception as exc:
-            log("alarm_speaker_failed", speaker=speaker or "default", error=str(exc)[-300:])
+            failure("alarm_speaker_failed", exc, limit=300, speaker=speaker or "default")
 
 
 def render_alarm(speech: Path, seconds: float) -> Path:
@@ -445,7 +406,8 @@ _NAMED = r"(?:(?: and)? (?:call it|called|name it|named|label it|labeled|labelle
 @skills.skill("timer",
               r"(?:set|start|create|make)(?: me)?(?: a| an| the)? timer(?: for| of)? (?P<dur>.+?)" + _NAMED
               + r"|(?:set|start|create|make)(?: me)? (?:a |an )?(?P<dur2>.+?) timer" + _NAMED.replace("name>", "name2>")
-              + r"|timer for (?P<dur3>.+?)" + _NAMED.replace("name>", "name3>"))
+              + r"|timer for (?P<dur3>.+?)" + _NAMED.replace("name>", "name3>"),
+              priority=skills.ALARMS)
 def _timer_skill(match, text):
     duration = match.group("dur") or match.group("dur2") or match.group("dur3")
     name = match.group("name") or match.group("name2") or match.group("name3") or ""
@@ -457,7 +419,8 @@ def _timer_skill(match, text):
 
 @skills.skill("timer_without_duration",
               r"(?:set|start|create|make)(?: me)?(?: a| an| the)? timer"
-              r"(?: (?:called|named|for) (?P<name>.+))?")
+              r"(?: (?:called|named|for) (?P<name>.+))?",
+              priority=skills.ALARMS)
 def _ask_duration(match, text):
     problem = _cannot_ring()
     if problem:
@@ -470,7 +433,8 @@ def _ask_duration(match, text):
               r"remind me in (?P<dur2>.+?) (?:to|about|that) (?P<what2>.+)"
               r"|remind me (?:to |about |that )?(?P<what>.+) in (?P<dur>.+)"
               r"|(?:set|create) a reminder (?:for|in) (?P<dur3>.+?) (?:to|for|about) (?P<what3>.+)"
-              r"|(?:set|create) a reminder (?:to|for|about) (?P<what4>.+) in (?P<dur4>.+)")
+              r"|(?:set|create) a reminder (?:to|for|about) (?P<what4>.+) in (?P<dur4>.+)",
+              priority=skills.ALARMS)
 def _reminder_skill(match, text):
     groups = match.groupdict()
     duration = next(groups[key] for key in ("dur", "dur2", "dur3", "dur4") if groups[key])
@@ -481,11 +445,14 @@ def _reminder_skill(match, text):
     return _set(seconds, _second_person(what.strip().strip("'\"").strip()), "reminder")
 
 
+# ALARMS + 20: after music_stop_plain (ALARMS + 10), which takes a bare "stop"
+# when music is playing and no alarm is ringing.
 @skills.skill("timer_stop",
               r"(?:stop|silence|dismiss|turn off|shut off)"
               r"(?: the| that| my| this)?(?: (?:timer|alarm|reminder|alert|beeping|noise|it|sound))?"
               r"|(?:turn|shut|switch) (?:it|that|the (?:timer|alarm|reminder)) off"
-              r"|shut up|enough|that's enough")
+              r"|shut up|enough|that's enough",
+              priority=skills.ALARMS + 20)
 def _stop_skill(match, text):
     if TIMERS.silence() or TIMERS.just_silenced():
         return "Okay."
@@ -507,7 +474,8 @@ def _stop_skill(match, text):
 @skills.skill("timer_cancel",
               r"(?:cancel|delete|remove|clear|stop)(?: all)?(?: of)?(?: my| the)? (?:timers|reminders|alarms)"
               r"|(?:cancel|delete|remove|clear|stop)(?: my| the| that)?(?: (?P<name>.+?))? (?:timer|reminder|alarm|alert)"
-              r"|(?:cancel|delete|remove)(?: my| the)? (?:timer|reminder) (?:for|called|named|to) (?P<name2>.+)")
+              r"|(?:cancel|delete|remove)(?: my| the)? (?:timer|reminder) (?:for|called|named|to) (?P<name2>.+)",
+              priority=skills.ALARMS + 20)
 def _cancel_skill(match, text):
     spoken = skills.normalize(text)
     name = clean_name(match.group("name") or match.group("name2") or "")
@@ -525,7 +493,7 @@ def _cancel_skill(match, text):
         return "You don't have any timers."
     if re.search(r"\b(timers|reminders|alarms)\b", spoken):
         removed = TIMERS.cancel(timers)
-        return f"Okay, I've cancelled {_count(len(removed), 'timer')}."
+        return f"Okay, I've cancelled {count(len(removed), 'timer')}."
     seconds = parse_duration(name) if name else None
     if seconds is not None:  # "cancel the 30 minute timer"
         found = [timer for timer in timers if abs(timer.seconds - seconds) < 1]
@@ -536,7 +504,7 @@ def _cancel_skill(match, text):
     if not found:
         return f"I couldn't find a timer called {name}."
     if len(found) > 1:
-        return (f"You have {_count(len(found), 'timer')}: {_list([timer.label() for timer in found])}. "
+        return (f"You have {count(len(found), 'timer')}: {join_list([timer.label() for timer in found])}. "
                 "Say cancel, and then its name, or cancel all timers.")
     TIMERS.cancel(found)
     return f"Okay, I've cancelled {found[0].label()}."
@@ -559,7 +527,8 @@ _LEAD = r"(?:(?:tell me|let me know|do you know|i want to know|i'd like to know)
               r"|what's left on(?: the| my)?(?: (?P<name4>.+?))? (?:timer|reminder)"
               r"|time (?:left|remaining)(?: on(?: the| my)?(?: (?P<name5>.+?))? (?:timer|reminder))?"
               r"|(?:check|status of)(?: on)?(?: the| my)?(?: (?P<name6>.+?))? (?:timer|timers|reminder|reminders)"
-              r")", log=False)
+              r")", log=False,
+              priority=skills.ALARMS + 20)
 def _query_skill(match, text):
     name = next((value for key, value in match.groupdict().items()
                  if key.startswith("name") and value), "")
@@ -570,10 +539,11 @@ def _query_skill(match, text):
     parts = [f"{say_remaining(timer.deadline - now)} left on {timer.label()}" for timer in timers]
     if len(parts) == 1:
         return parts[0][0].upper() + parts[0][1:] + "."
-    return f"You have {_count(len(parts), 'timer')}. " + _list(parts).capitalize() + "."
+    return f"You have {count(len(parts), 'timer')}. " + join_list(parts).capitalize() + "."
 
 
-@skills.skill("timer_duration_answer", r"(?:for )?(?P<dur>.+)")
+# Matches anything, so it declines unless "For how long?" is outstanding.
+@skills.skill("timer_duration_answer", r"(?:for )?(?P<dur>.+)", priority=skills.FOLLOW_UP)
 def _duration_answer(match, text):
     """Answers "For how long?". Declines unless that question is outstanding."""
     seconds = parse_duration(match.group("dur"))
@@ -584,10 +554,3 @@ def _duration_answer(match, text):
         return None
     return _set(seconds, pending[0])
 
-
-def _count(number, noun):
-    return f"{_words(number)} {noun}{'' if number == 1 else 's'}"
-
-
-def _list(items):
-    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]

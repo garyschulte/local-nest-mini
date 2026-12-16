@@ -4,7 +4,6 @@
 import json
 import atexit
 import math
-import os
 import re
 import subprocess
 import threading
@@ -20,9 +19,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from .config import data_dir, env_bool, env_float, env_int, env_path, env_str
+from .log import failure
 from .monitor import start_monitor
 from .fast_tts import FastTTS
-from .live_turn import LiveTurns
+from . import player as cast
 from .player import PLAYER, player_for
 from . import processor
 from .processor import history_state, remember_speaker, reset_history, respond
@@ -32,45 +33,43 @@ from .reply_stream import ReplyStreams
 from .tasks import TASKS, TaskCancelled
 from .telemetry import ProcessPeak
 from .test_pipeline import TestPipeline
-from .voice_live import enabled as voice_live_enabled
 
-DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
-TTS_DIR = Path(os.environ.get("TTS_DIR", str(DATA_DIR / "tts")))
+DATA_DIR = data_dir()
+TTS_DIR = env_path("TTS_DIR", DATA_DIR / "tts")
 TTS_DIR.mkdir(parents=True, exist_ok=True)
 
-STT_MODEL = Path(os.environ.get("STT_MODEL", "/app/models/stt/futo.bin"))
-WHISPER_BIN = Path(os.environ.get("WHISPER_BIN", "/usr/local/bin/whisper-cli"))
-WHISPER_GPU_BIN = os.environ.get("WHISPER_GPU_BIN", "")
+STT_MODEL = env_path("STT_MODEL", "/app/models/stt/futo-base.en.bin")
+WHISPER_BIN = env_path("WHISPER_BIN", "/usr/local/bin/whisper-cli")
+WHISPER_GPU_BIN = env_str("WHISPER_GPU_BIN")
 # Optional resident whisper.cpp server (keeps the model loaded and the GPU warm).
 # When it fails, transcription falls back to the CLI binaries above.
-WHISPER_SERVER_URL = os.environ.get("WHISPER_SERVER_URL", "").rstrip("/")
-WHISPER_SERVER_TIMEOUT = float(os.environ.get("WHISPER_SERVER_TIMEOUT", "30"))
+WHISPER_SERVER_URL = env_str("WHISPER_SERVER_URL").rstrip("/")
+WHISPER_SERVER_TIMEOUT = env_float("WHISPER_SERVER_TIMEOUT", 30.0)
 # Greedy decoding by default: whisper-cli otherwise uses a 5-wide beam search,
 # five times the decoder work for little gain on short voice commands.
-STT_BEAM_SIZE = int(os.environ.get("STT_BEAM_SIZE", "1"))
-STT_BEST_OF = int(os.environ.get("STT_BEST_OF", "1"))
+STT_BEAM_SIZE = env_int("STT_BEAM_SIZE", 1)
+STT_BEST_OF = env_int("STT_BEST_OF", 1)
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 FAST_TTS = FastTTS(
-    os.environ.get("FAST_TTS_PYTHON", str(PROJECT_DIR / "models/fast-tts-env/bin/python")),
-    os.environ.get("FAST_TTS_DIR", str(PROJECT_DIR / "models/fast-tts")),
-    threads=int(os.environ.get("FAST_TTS_THREADS", "2")))
+    env_str("FAST_TTS_PYTHON", str(PROJECT_DIR / "models/fast-tts-env/bin/python")),
+    env_str("FAST_TTS_DIR", str(PROJECT_DIR / "models/fast-tts")),
+    threads=env_int("FAST_TTS_THREADS", 2))
 atexit.register(FAST_TTS.close)
-PC_IP = os.environ.get("PC_IP", "127.0.0.1")
-PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", f"http://{PC_IP}/tts").rstrip("/")
-LISTEN_HOST = os.environ.get("LISTEN_HOST", "127.0.0.1")
-LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "8099"))
-STT_THREADS = int(os.environ.get("STT_THREADS", "6"))
+PC_IP = env_str("PC_IP", "127.0.0.1")
+PUBLIC_BASE_URL = env_str("PUBLIC_BASE_URL", f"http://{PC_IP}/tts").rstrip("/")
+LISTEN_HOST = env_str("LISTEN_HOST", "127.0.0.1")
+LISTEN_PORT = env_int("LISTEN_PORT", 8099)
+STT_THREADS = env_int("STT_THREADS", 6)
 # ffmpeg defaults to ~30 threads on this CPU; the unit caps tasks, and these
 # clips are tiny. One decoder/filter thread keeps each call at ~6 threads.
 FFMPEG_THREADS = ("-threads", "1", "-filter_threads", "1")
-MAX_BODY = int(os.environ.get("MAX_BODY", str(32 * 1024 * 1024)))
-PLAYER_ENABLED = os.environ.get("PLAYER_ENABLED", "0").lower() in {"1", "true", "yes"}
-OUTPUT_MODE = os.environ.get("OUTPUT_MODE", "cast").lower()
-NATIVE_BITRATE = os.environ.get("NATIVE_BITRATE", "32k")
-NATIVE_TEMPLATE = Path(os.environ.get("NATIVE_TEMPLATE", str(DATA_DIR / "native-template.bin")))
-MONITOR_HOST = os.environ.get("MONITOR_HOST", "127.0.0.1")
-MONITOR_PORT = int(os.environ.get("MONITOR_PORT", "53412"))
-MONITOR_ENABLED = os.environ.get("MONITOR_ENABLED", "1").lower() in {"1", "true", "yes"}
+MAX_BODY = env_int("MAX_BODY", 32 * 1024 * 1024)
+OUTPUT_MODE = env_str("OUTPUT_MODE", "cast").lower()
+NATIVE_BITRATE = env_str("NATIVE_BITRATE", "32k")
+NATIVE_TEMPLATE = env_path("NATIVE_TEMPLATE", DATA_DIR / "native-template.bin")
+MONITOR_HOST = env_str("MONITOR_HOST", "127.0.0.1")
+MONITOR_PORT = env_int("MONITOR_PORT", 53412)
+MONITOR_ENABLED = env_bool("MONITOR_ENABLED", True)
 LOG_PATH = DATA_DIR / "logs" / "proxy-events.jsonl"
 CAST_SDK_FILES = ("cast_receiver_framework.js", "castlite_js_lib.js", "sizzle.js")
 
@@ -194,11 +193,11 @@ def _multipart(fields: dict, filename: str, content: bytes) -> tuple[bytes, str]
     return b"".join(parts), f"multipart/form-data; boundary={boundary}"
 
 
-def _transcribe_server(wav: Path, lang: str, audio_ctx: int, task_id: str | None) -> str | None:
+def _transcribe_server(wav: Path, audio_ctx: int, task_id: str | None) -> str | None:
     """Transcribe with the resident whisper-server; None means fall back to the CLI."""
     TASKS.check(task_id)
     body, content_type = _multipart({
-        "language": lang, "audio_ctx": audio_ctx, "beam_size": STT_BEAM_SIZE,
+        "language": "en", "audio_ctx": audio_ctx, "beam_size": STT_BEAM_SIZE,
         "best_of": STT_BEST_OF, "no_timestamps": "true", "response_format": "json",
     }, wav.name, wav.read_bytes())
     request = urllib.request.Request(f"{WHISPER_SERVER_URL}/inference", data=body,
@@ -208,13 +207,13 @@ def _transcribe_server(wav: Path, lang: str, audio_ctx: int, task_id: str | None
             payload = json.loads(response.read())
         text = payload["text"]
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        print(json.dumps({"kind": "whisper_server_failed", "error": str(exc)[-500:]}), flush=True)
+        failure("whisper_server_failed", exc)
         return None
     TASKS.check(task_id)
     return " ".join(line.strip() for line in str(text).splitlines() if line.strip())
 
 
-def transcribe_audio(source: Path, lang: str = "auto", task_id: str | None = None) -> str:
+def transcribe_audio(source: Path, task_id: str | None = None) -> str:
     if not STT_MODEL.is_file():
         raise RuntimeError(f"STT model missing: {STT_MODEL}")
     started = time.monotonic()
@@ -225,9 +224,8 @@ def transcribe_audio(source: Path, lang: str = "auto", task_id: str | None = Non
         _prepare_audio(source, wav, task_id)
         duration = _audio_duration(wav, task_id)
         audio_ctx = min(1500, max(64, math.ceil(duration * 50) + 64)) if duration else 1500
-        lang = _english(lang)
         if WHISPER_SERVER_URL:
-            text = _transcribe_server(wav, lang, audio_ctx, task_id)
+            text = _transcribe_server(wav, audio_ctx, task_id)
             if text is not None:
                 if task_id:
                     elapsed = time.monotonic() - started
@@ -236,7 +234,7 @@ def transcribe_audio(source: Path, lang: str = "auto", task_id: str | None = Non
                         "first_chunk_seconds": elapsed, "total_seconds": elapsed,
                     })
                 return text
-        args = ["-m", STT_MODEL, "-l", lang, "-t", STT_THREADS, "-nt", "-np",
+        args = ["-m", STT_MODEL, "-l", "en", "-t", STT_THREADS, "-nt", "-np",
                 "-bs", STT_BEAM_SIZE, "-bo", STT_BEST_OF,
                 "--audio-ctx", str(audio_ctx), "-f", wav]
         result = None
@@ -267,7 +265,8 @@ def transcribe_audio(source: Path, lang: str = "auto", task_id: str | None = Non
 
 
 def _english(lang):
-    """The assistant only speaks English: "en", an English locale, "auto" or nothing."""
+    """Requests may still name a language; the assistant only speaks English.
+    "en", an English locale, "auto" or nothing pass; anything else is refused."""
     lang = str(lang or "en").strip().lower()
     if lang in {"auto", "en"} or lang.startswith("en-"):
         return "en"
@@ -304,19 +303,18 @@ def shift_pitch(path: Path, semitones: float, task_id=None) -> None:
             raise RuntimeError(result.stderr.decode(errors="replace").strip() or "ffmpeg failed")
         shifted.replace(path)
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
-        print(json.dumps({"kind": "pitch_shift_failed", "error": str(exc)[-300:]}), flush=True)
+        failure("pitch_shift_failed", exc, limit=300)
     finally:
         shifted.unlink(missing_ok=True)
 
 
-def synthesize(text: str, lang: str = "en", task_id: str | None = None, *, pitch=True) -> Path:
+def synthesize(text: str, task_id: str | None = None, *, pitch=True) -> Path:
     """Speak text to a WAV. pitch=False leaves a skill reply's pitch shift to the caller."""
     text = text.strip()
     if not text:
         raise ValueError("text must not be empty")
     if len(text) > 2000:
         raise ValueError("text is too long (max 2000 characters)")
-    lang = _english(lang)
     output = TTS_DIR / f"reply-{uuid.uuid4().hex}.wav"
     started = time.monotonic()
     text = _strip_sound_tags(text)
@@ -371,13 +369,13 @@ def transcode_ogg(source: Path, task_id: str | None = None, *, semitones=0) -> P
     return output
 
 
-def synthesize_lines(next_line, lang, task_id):
+def synthesize_lines(next_line, task_id):
     """Synthesize each incoming sentence as it arrives."""
     while (line := next_line()) is not None:
         text = _strip_sound_tags(line)
         if text:
             TASKS.check(task_id)
-            yield text, synthesize(text, lang, task_id, pitch=False)
+            yield text, synthesize(text, task_id, pitch=False)
 
 
 def _wants_play(data, query):
@@ -387,7 +385,7 @@ def _wants_play(data, query):
 
 def _cast_ready():
     """Cast can play the sentences after the first one."""
-    return (PLAYER_ENABLED and PLAYER.available()
+    return (cast.ENABLED and PLAYER.available()
             and all((DATA_DIR / "cast" / name).is_file() for name in CAST_SDK_FILES))
 
 
@@ -403,7 +401,7 @@ def _task_id(query, data=None):
     return raw[:200] or None
 
 
-def announce(text, lang="en", speaker=None, task_id=None):
+def announce(text, speaker=None, task_id=None):
     """Speak on a speaker unprompted, over Cast, in any OUTPUT_MODE.
 
     Voice turns can only answer a question; this is the only way to start
@@ -413,11 +411,11 @@ def announce(text, lang="en", speaker=None, task_id=None):
     text = (text or "").strip()
     if not text:
         raise ValueError("text is required")
-    if not PLAYER_ENABLED:
+    if not cast.ENABLED:
         raise RuntimeError("Cast playback is disabled; set PLAYER_ENABLED=1")
     task_id = _ensure_task(task_id, source="announce", speaker=speaker or "default")
-    TASKS.start(task_id, "tts", text=text, lang=lang)
-    audio = synthesize(text, lang, task_id)
+    TASKS.start(task_id, "tts", text=text)
+    audio = synthesize(text, task_id)
     urls = tts_urls(audio)
     TASKS.finish(task_id, "tts", audio_url=urls["audio_url"])
     TASKS.start(task_id, "output", transport="cast", speaker=speaker or "default")
@@ -430,7 +428,7 @@ def announce(text, lang="en", speaker=None, task_id=None):
         _fail(task_id, "output", exc)
         raise
     TASKS.finish(task_id, "output", **played)
-    return {"text": text, "lang": lang, "speaker": speaker or "default",
+    return {"text": text, "lang": "en", "speaker": speaker or "default",
             "task_id": task_id, **urls, "player": played}
 
 
@@ -483,20 +481,8 @@ STREAMS = ReplyStreams(TASKS, respond=respond, synthesize=synthesize_lines,
                        on_done=_reply_done, player_for=player_for, shift=_shift_for)
 
 
-def _speak_pcm(text, lang, task_id):
-    path = synthesize(text, lang, task_id)
-    try:
-        output = _run(["ffmpeg", "-v", "error", *FFMPEG_THREADS, "-i", path,
-                       "-ac", "1", "-ar", "24000", "-f", "s16le", "pipe:1"],
-                      timeout=15, task_id=task_id)
-        if output.returncode:
-            raise RuntimeError("Could not convert speech to PCM")
-        return output.stdout
-    finally:
-        path.unlink(missing_ok=True)
-
-
-LIVE_TURNS = LiveTurns(TASKS, PLAYER, PUBLIC_BASE_URL, transcribe_audio, _speak_pcm)
+class _Request(SimpleNamespace):
+    """One POST: its query, body and the task/stage that errors are reported against."""
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -526,307 +512,309 @@ class Handler(BaseHTTPRequestHandler):
     def _query(self):
         return parse_qs(urlparse(self.path).query)
 
-    def _voice_chunks(self):
-        remaining = MAX_BODY
-        while True:
-            header = self.rfile.readline(32)
-            if not header:
-                raise EOFError("Voice capture disconnected")
-            if not re.fullmatch(rb"[0-9a-fA-F]+\r\n", header):
-                raise ValueError("Invalid voice chunk header")
-            size = int(header, 16)
-            if size > remaining or size % 2:
-                raise ValueError("Invalid voice chunk size")
-            chunk = self.rfile.read(size)
-            if len(chunk) != size or self.rfile.read(2) != b"\r\n":
-                raise EOFError("Voice capture ended inside a chunk")
-            if not size:
-                return
-            remaining -= size
-            yield chunk
+    # GET routes ------------------------------------------------------------
 
     def do_GET(self):
         path = urlparse(self.path).path
-        if path == "/health":
-            checks = {
-                "stt_model": STT_MODEL.is_file(),
-                "whisper": WHISPER_BIN.is_file(),
-                "tts": FAST_TTS.available(),
-                "tts_dir": TTS_DIR.is_dir(),
-                # Native replies work without Cast (one clip); the switch and Cast mode need it.
-                "player": not PLAYER_ENABLED or PLAYER.available(),
-                "output_mode": OUTPUT_MODE,
-                "voice_live": "configured" if voice_live_enabled() else "disabled",
-                "native_template": OUTPUT_MODE != "native" or NATIVE_TEMPLATE.is_file(),
-            }
-            self._json(200 if all(checks.values()) else 503,
-                       {"ok": all(checks.values()), "checks": checks})
+        handler = self.GET_ROUTES.get(path)
+        if handler is not None:
+            handler(self)
             return
-        if path == "/timers":
-            now = timers.TIMERS.clock()
-            self._json(200, {
-                "timers": [{"name": timer.name, "kind": timer.kind, "seconds": timer.seconds,
-                            "remaining": round(max(0.0, timer.deadline - now), 1)}
-                           for timer in timers.TIMERS.active()],
-                "ringing": [timer.label() for timer in timers.TIMERS.ringing()],
-                "speakers": [speaker or "default" for speaker in timers.TIMERS.speakers()],
-            })
-            return
-        if path == "/memory":
-            self._json(200, {**history_state(), "skills": skills.names()})
-            return
-        if path == "/context":
-            # What the model is sent before the next question, word for word.
-            self._json(200, processor.context_snapshot())
-            return
-        if path == "/commands":
-            # The in-memory command log, oldest first; ?minutes=5 or ?last=3 narrows it.
-            query = parse_qs(urlparse(self.path).query)
-            try:
-                minutes = float(query["minutes"][0]) if "minutes" in query else None
-                last = int(query["last"][0]) if "last" in query else None
-            except ValueError:
-                self._json(400, {"error": "minutes and last must be numbers"})
+        for pattern, handler in self.GET_PATTERNS:
+            match = pattern.fullmatch(path)
+            if match:
+                handler(self, *match.groups())
                 return
-            self._json(200, {"commands": skills.recent_commands(
-                count=last, seconds=minutes * 60 if minutes is not None else None)})
+        self._get_index()
+
+    def _get_health(self):
+        checks = {
+            "stt_model": STT_MODEL.is_file(),
+            "whisper": WHISPER_BIN.is_file(),
+            "tts": FAST_TTS.available(),
+            "tts_dir": TTS_DIR.is_dir(),
+            # Native replies work without Cast (one clip); the switch and Cast mode need it.
+            "player": not cast.ENABLED or PLAYER.available(),
+            "output_mode": OUTPUT_MODE,
+            "native_template": OUTPUT_MODE != "native" or NATIVE_TEMPLATE.is_file(),
+        }
+        self._json(200 if all(checks.values()) else 503,
+                   {"ok": all(checks.values()), "checks": checks})
+
+    def _get_timers(self):
+        now = timers.TIMERS.clock()
+        self._json(200, {
+            "timers": [{"name": timer.name, "kind": timer.kind, "seconds": timer.seconds,
+                        "remaining": round(max(0.0, timer.deadline - now), 1)}
+                       for timer in timers.TIMERS.active()],
+            "ringing": [timer.label() for timer in timers.TIMERS.ringing()],
+            "speakers": [speaker or "default" for speaker in timers.TIMERS.speakers()],
+        })
+
+    def _get_memory(self):
+        self._json(200, {**history_state(), "skills": skills.names()})
+
+    def _get_context(self):
+        # What the model is sent before the next question, word for word.
+        self._json(200, processor.context_snapshot())
+
+    def _get_commands(self):
+        # The in-memory command log, oldest first; ?minutes=5 or ?last=3 narrows it.
+        query = self._query()
+        try:
+            minutes = float(query["minutes"][0]) if "minutes" in query else None
+            last = int(query["last"][0]) if "last" in query else None
+        except ValueError:
+            self._json(400, {"error": "minutes and last must be numbers"})
             return
-        if path == "/models":
-            self._json(200, {
-                "stt": str(STT_MODEL),
-                "tts": FAST_TTS.model(),
-            })
+        self._json(200, {"commands": skills.recent_commands(
+            count=last, seconds=minutes * 60 if minutes is not None else None)})
+
+    def _get_models(self):
+        self._json(200, {
+            "stt": str(STT_MODEL),
+            "tts": FAST_TTS.model(),
+        })
+
+    def _get_tasks(self):
+        self._json(200, {"tasks": TASKS.snapshot()})
+
+    def _get_tts(self, requested):
+        name = Path(requested).name
+        audio = TTS_DIR / name
+        if name != requested or not audio.is_file() or audio.suffix.lower() != ".wav":
+            self._json(404, {"error": "not found"})
             return
-        if path == "/tasks":
-            self._json(200, {"tasks": TASKS.snapshot()})
-            return
-        if match := re.fullmatch(r"/tts/live/([0-9a-f]{32})\.mp3", path):
-            stream = LIVE_TURNS.get(match[1])
-            if stream is None:
-                self._json(404, {"error": "Voice stream unavailable"})
-                return
-            self.send_response(200)
-            self.send_header("content-type", "audio/mpeg")
-            self.send_header("access-control-allow-origin", "*")
-            self.send_header("cache-control", "no-store")
-            self.send_header("connection", "close")
-            self.end_headers()
-            self.close_connection = True
-            self.connection.settimeout(10)
-            try:
-                for audio in stream.read():
-                    self.wfile.write(audio)
-            except (BrokenPipeError, ConnectionResetError, TimeoutError):
-                pass
-            return
-        if path.startswith("/tts/"):
-            name = Path(path[5:]).name
-            audio = TTS_DIR / name
-            if name != path[5:] or not audio.is_file() or audio.suffix.lower() != ".wav":
-                self._json(404, {"error": "not found"})
-                return
-            body = audio.read_bytes()
-            self.send_response(200)
-            self.send_header("content-type", "audio/wav")
-            self.send_header("access-control-allow-origin", "*")
-            self.send_header("content-length", str(len(body)))
-            self.send_header("cache-control", "no-store")
-            self.end_headers()
-            try:
-                self.wfile.write(body)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-            return
+        body = audio.read_bytes()
+        self.send_response(200)
+        self.send_header("content-type", "audio/wav")
+        self.send_header("access-control-allow-origin", "*")
+        self.send_header("content-length", str(len(body)))
+        self.send_header("cache-control", "no-store")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _get_index(self):
         self._json(200, {
             "service": "local-nest-mini processor",
             "endpoints": ["/health", "/models", "/memory", "/context", "/process", "/transcribe", "/turn", "/speak", "/answer", "/task/start", "/task/output", "/tasks"],
         })
 
+    # POST routes -----------------------------------------------------------
+
     def do_POST(self):
-        task_id = None
-        stage = "request"
+        req = _Request(task_id=None, stage="request")
         try:
-            query = self._query()
+            req.query = self._query()
             path = urlparse(self.path).path
-            if path == "/voice/live":
-                task_id = _task_id(query)
-                if (not voice_live_enabled() or self.client_address[0] != "127.0.0.1"
-                        or not re.fullmatch(r"[0-9a-f]{32}", task_id or "")
-                        or self.headers.get("transfer-encoding") != "chunked"):
-                    self._json(400, {"error": "Invalid local voice capture"})
-                    return
-                self.connection.settimeout(15)
-                LIVE_TURNS.run(task_id, self._voice_chunks(),
-                               lambda: self._json(202, {"task_id": task_id}))
+            req.raw = self._body()
+            req.data = json.loads(req.raw or b"{}") if path not in self.RAW_BODY_ROUTES else {}
+            req.task_id = _task_id(req.query, req.data)
+            handler = self.POST_ROUTES.get(path)
+            if handler is None:
+                self._json(404, {"error": "not found"})
                 return
-            raw = self._body()
-            data = json.loads(raw or b"{}") if path not in {"/transcribe", "/turn"} else {}
-            task_id = _task_id(query, data)
-            if path == "/task/cancel":
-                if not task_id:
-                    raise ValueError("task_id is required")
-                music.MUSIC.on_delivered(task_id)
-                # Remember cancellation even if the S3 worker is still waiting
-                # for its model lock and has not sent /task/start yet.
-                if not TASKS.exists(task_id):
-                    TASKS.create(task_id, source="nest")
-                TASKS.cancel(task_id)
-                if stream := LIVE_TURNS.get(task_id):
-                    threading.Thread(target=PLAYER.stop, args=(stream.url,), daemon=True).start()
-                self._json(200, {"task_id": task_id, "interrupted": True})
-                return
-            if path == "/task/start":
-                meta = dict(data)
-                meta.pop("task_id", None)
-                created = meta.pop("received", None)
-                task_id = _ensure_task(task_id, created=created, source="nest", **meta)
-                TASKS.finish(task_id, "received", **meta)
-                TASKS.check(task_id)
-                self._json(200, {"task_id": task_id})
-                return
-            if path == "/task/output":
-                task_id = _ensure_task(task_id, source="nest")
-                meta = dict(data)
-                meta.pop("task_id", None)
-                error = meta.pop("error", None)
-                timing = {key: meta[key] for key in ("endpoint_to_native_ms", "speech_to_native_ms")
-                          if key in meta}
-                if STREAMS.deliver(task_id, meta.get("bytes", 0), error, **timing):
-                    # Music resumes when the stream's last sentence has played.
-                    self._json(200, {"task_id": task_id, "streaming": True})
-                    return
-                # The speaker is playing the reply now; music resumes after it.
-                music.MUSIC.on_delivered(task_id)
-                if error:
-                    TASKS.fail(task_id, "output", str(error), **meta)
-                else:
-                    TASKS.finish(task_id, "output", **meta)
-                self._json(200, {"task_id": task_id})
-                return
-            if path == "/reset":
-                dropped = reset_history()
-                self._json(200, {"reset": True, "messages": dropped})
-                return
-            if path == "/process":
-                task_id = _ensure_task(task_id, source="http", final_stage="process")
-                text = str(data.get("input", "")).strip()
-                remember_speaker(task_id, str(data.get("speaker") or "").strip() or None)
-                stage = "process"
-                TASKS.start(task_id, stage)
-                response = respond(text, task_id=task_id)
-                TASKS.check(task_id)
-                TASKS.finish(task_id, stage, input=text, response=response)
-                self._json(200, {"input": text, "response": response, "task_id": task_id})
-                return
-            if path == "/timers/stop":
-                # Called on the wake word: quiet alarms and music so the
-                # question can be heard.
-                music.MUSIC.on_wake(str(data.get("speaker") or "").strip() or None)
-                self._json(200, {"silenced": timers.TIMERS.silence()})
-                return
-            if path == "/announce":
-                stage = "output"
-                result = announce(str(data.get("text", "")), str(data.get("lang", "en")),
-                                  str(data.get("speaker", "")).strip() or None, task_id)
-                self._json(200, result)
-                return
-            if path == "/speak":
-                task_id = _ensure_task(task_id, source="http")
-                text = str(data.get("text", "")).strip()
-                lang = _english(data.get("lang", query.get("lang", ["en"])[0]))
-                stage = "tts"
-                TASKS.start(task_id, stage, text=text, lang=lang)
-                audio = synthesize(text, lang, task_id)
-                result = {"text": text, "lang": lang, **tts_urls(audio), "task_id": task_id}
-                if OUTPUT_MODE == "native":
-                    result["audio_ogg_path"] = str(transcode_ogg(audio, task_id))
-                TASKS.finish(task_id, stage, audio_url=result["audio_url"])
-                _output(task_id, result, data, query)
-                self._json(200, result)
-                return
-            if path == "/answer":
-                task_id = _ensure_task(task_id, source="http")
-                text = str(data.get("text", "")).strip()
-                lang = _english(data.get("lang"))
-                speaker = str(data.get("speaker") or "").strip() or None
-                remember_speaker(task_id, speaker)
-                # Speaker turns stream: the first sentence is the native reply and
-                # later ones play over Cast (music is held until the reply ends).
-                if OUTPUT_MODE == "native" and data.get("native_ack") is True:
-                    stage = "process"
-                    self._json(200, STREAMS.start(task_id, text, lang, speaker=speaker,
-                                                  cast=_cast_ready()))
-                    return
-                stage = "process"
-                TASKS.start(task_id, stage, text=text, lang=lang)
-                reply = respond(text, task_id=task_id)
-                TASKS.check(task_id)
-                TASKS.finish(task_id, stage, response=reply)
-                stage = "tts"
-                TASKS.start(task_id, stage, text=reply, lang=lang)
-                audio = synthesize(reply, lang, task_id)
-                music.MUSIC.on_reply(task_id, speaker, _audio_duration(audio, task_id))
-                result = {"input": text, "response": reply, "lang": lang, **tts_urls(audio), "task_id": task_id}
-                if OUTPUT_MODE == "native":
-                    result["audio_ogg_path"] = str(transcode_ogg(audio, task_id))
-                TASKS.finish(task_id, stage, audio_url=result["audio_url"])
-                _output(task_id, result, data, query)
-                self._json(200, result)
-                return
-            if path in {"/transcribe", "/turn"}:
-                if not raw:
-                    raise ValueError("audio body is required")
-                final_stage = "transcribe" if path == "/transcribe" else "output"
-                task_id = _ensure_task(task_id, source="http", final_stage=final_stage)
-                lang = _english(query.get("lang", ["en"])[0])
-                stage = "transcribe"
-                TASKS.start(task_id, stage, lang=lang, bytes=len(raw))
-                with tempfile.NamedTemporaryFile(prefix="input-", suffix=".audio",
-                                                 dir=DATA_DIR, delete=False) as temp:
-                    temp.write(raw)
-                    source = Path(temp.name)
-                try:
-                    text = transcribe_audio(source, lang, task_id)
-                finally:
-                    source.unlink(missing_ok=True)
-                TASKS.finish(task_id, stage, text=text, lang=lang)
-                if path == "/transcribe":
-                    self._json(200, {"text": text, "lang": lang, "task_id": task_id})
-                    return
-                stage = "process"
-                TASKS.start(task_id, stage, text=text)
-                reply = respond(text, task_id=task_id)
-                TASKS.check(task_id)
-                TASKS.finish(task_id, stage, response=reply)
-                result = {"input": text, "response": reply, "lang": lang, "task_id": task_id}
-                if query.get("speak", ["1"])[0] not in {"0", "false", "no"}:
-                    stage = "tts"
-                    TASKS.start(task_id, stage, text=reply, lang=lang)
-                    audio = synthesize(reply, lang, task_id)
-                    result.update(tts_urls(audio))
-                    if OUTPUT_MODE == "native":
-                        result["audio_ogg_path"] = str(transcode_ogg(audio, task_id))
-                    TASKS.finish(task_id, stage, audio_url=result["audio_url"])
-                    _output(task_id, result, data, query)
-                else:
-                    TASKS.skip(task_id, "tts", reason="speak=false")
-                    TASKS.skip(task_id, "output", reason="speak=false")
-                self._json(200, result)
-                return
-            self._json(404, {"error": "not found"})
+            handler(self, req)
         except TaskCancelled as exc:
-            if task_id:
-                TASKS.stage(task_id, stage, "interrupted", error=str(exc))
-            self._json(409, {"error": "interrupted", "task_id": task_id})
+            if req.task_id:
+                TASKS.stage(req.task_id, req.stage, "interrupted", error=str(exc))
+            self._json(409, {"error": "interrupted", "task_id": req.task_id})
         except (ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
-            if task_id:
-                _fail(task_id, stage, exc)
+            if req.task_id:
+                _fail(req.task_id, req.stage, exc)
             self._json(400 if isinstance(exc, ValueError) else 500,
-                       {"error": f"{type(exc).__name__}: {exc}", "task_id": task_id})
+                       {"error": f"{type(exc).__name__}: {exc}", "task_id": req.task_id})
         except Exception as exc:
-            if task_id:
-                _fail(task_id, stage, exc)
-            self._json(500, {"error": f"{type(exc).__name__}: {exc}", "task_id": task_id})
+            if req.task_id:
+                _fail(req.task_id, req.stage, exc)
+            self._json(500, {"error": f"{type(exc).__name__}: {exc}", "task_id": req.task_id})
+
+    def _post_task_cancel(self, req):
+        if not req.task_id:
+            raise ValueError("task_id is required")
+        music.MUSIC.on_delivered(req.task_id)
+        # Remember cancellation even if the S3 worker is still waiting
+        # for its model lock and has not sent /task/start yet.
+        if not TASKS.exists(req.task_id):
+            TASKS.create(req.task_id, source="nest")
+        TASKS.cancel(req.task_id)
+        self._json(200, {"task_id": req.task_id, "interrupted": True})
+
+    def _post_task_start(self, req):
+        meta = dict(req.data)
+        meta.pop("task_id", None)
+        created = meta.pop("received", None)
+        req.task_id = _ensure_task(req.task_id, created=created, source="nest", **meta)
+        TASKS.finish(req.task_id, "received", **meta)
+        TASKS.check(req.task_id)
+        self._json(200, {"task_id": req.task_id})
+
+    def _post_task_output(self, req):
+        task_id = req.task_id = _ensure_task(req.task_id, source="nest")
+        meta = dict(req.data)
+        meta.pop("task_id", None)
+        error = meta.pop("error", None)
+        timing = {key: meta[key] for key in ("endpoint_to_native_ms", "speech_to_native_ms")
+                  if key in meta}
+        if STREAMS.deliver(task_id, meta.get("bytes", 0), error, **timing):
+            # Music resumes when the stream's last sentence has played.
+            self._json(200, {"task_id": task_id, "streaming": True})
+            return
+        # The speaker is playing the reply now; music resumes after it.
+        music.MUSIC.on_delivered(task_id)
+        if error:
+            TASKS.fail(task_id, "output", str(error), **meta)
+        else:
+            TASKS.finish(task_id, "output", **meta)
+        self._json(200, {"task_id": task_id})
+
+    def _post_reset(self, req):
+        dropped = reset_history()
+        self._json(200, {"reset": True, "messages": dropped})
+
+    def _post_process(self, req):
+        task_id = req.task_id = _ensure_task(req.task_id, source="http", final_stage="process")
+        text = str(req.data.get("input", "")).strip()
+        remember_speaker(task_id, str(req.data.get("speaker") or "").strip() or None)
+        req.stage = "process"
+        TASKS.start(task_id, req.stage)
+        response = respond(text, task_id=task_id)
+        TASKS.check(task_id)
+        TASKS.finish(task_id, req.stage, input=text, response=response)
+        self._json(200, {"input": text, "response": response, "task_id": task_id})
+
+    def _post_timers_stop(self, req):
+        # Called on the wake word: quiet alarms and music so the
+        # question can be heard.
+        music.MUSIC.on_wake(str(req.data.get("speaker") or "").strip() or None)
+        self._json(200, {"silenced": timers.TIMERS.silence()})
+
+    def _post_announce(self, req):
+        req.stage = "output"
+        _english(str(req.data.get("lang", "en")))
+        result = announce(str(req.data.get("text", "")),
+                          str(req.data.get("speaker", "")).strip() or None, req.task_id)
+        self._json(200, result)
+
+    def _post_speak(self, req):
+        data, query = req.data, req.query
+        task_id = req.task_id = _ensure_task(req.task_id, source="http")
+        text = str(data.get("text", "")).strip()
+        _english(data.get("lang", query.get("lang", ["en"])[0]))
+        req.stage = "tts"
+        TASKS.start(task_id, req.stage, text=text)
+        audio = synthesize(text, task_id)
+        result = {"text": text, "lang": "en", **tts_urls(audio), "task_id": task_id}
+        if OUTPUT_MODE == "native":
+            result["audio_ogg_path"] = str(transcode_ogg(audio, task_id))
+        TASKS.finish(task_id, req.stage, audio_url=result["audio_url"])
+        _output(task_id, result, data, query)
+        self._json(200, result)
+
+    def _post_answer(self, req):
+        data, query = req.data, req.query
+        task_id = req.task_id = _ensure_task(req.task_id, source="http")
+        text = str(data.get("text", "")).strip()
+        _english(data.get("lang"))
+        speaker = str(data.get("speaker") or "").strip() or None
+        remember_speaker(task_id, speaker)
+        # Speaker turns stream: the first sentence is the native reply and
+        # later ones play over Cast (music is held until the reply ends).
+        if OUTPUT_MODE == "native" and data.get("native_ack") is True:
+            req.stage = "process"
+            self._json(200, STREAMS.start(task_id, text, speaker=speaker, cast=_cast_ready()))
+            return
+        req.stage = "process"
+        TASKS.start(task_id, req.stage, text=text)
+        reply = respond(text, task_id=task_id)
+        TASKS.check(task_id)
+        TASKS.finish(task_id, req.stage, response=reply)
+        req.stage = "tts"
+        TASKS.start(task_id, req.stage, text=reply)
+        audio = synthesize(reply, task_id)
+        music.MUSIC.on_reply(task_id, speaker, _audio_duration(audio, task_id))
+        result = {"input": text, "response": reply, "lang": "en", **tts_urls(audio), "task_id": task_id}
+        if OUTPUT_MODE == "native":
+            result["audio_ogg_path"] = str(transcode_ogg(audio, task_id))
+        TASKS.finish(task_id, req.stage, audio_url=result["audio_url"])
+        _output(task_id, result, data, query)
+        self._json(200, result)
+
+    def _transcribed(self, req, final_stage):
+        """Transcribe the request's audio body: the start of /transcribe and /turn."""
+        if not req.raw:
+            raise ValueError("audio body is required")
+        task_id = req.task_id = _ensure_task(req.task_id, source="http", final_stage=final_stage)
+        _english(req.query.get("lang", ["en"])[0])
+        req.stage = "transcribe"
+        TASKS.start(task_id, req.stage, bytes=len(req.raw))
+        with tempfile.NamedTemporaryFile(prefix="input-", suffix=".audio",
+                                         dir=DATA_DIR, delete=False) as temp:
+            temp.write(req.raw)
+            source = Path(temp.name)
+        try:
+            text = transcribe_audio(source, task_id)
+        finally:
+            source.unlink(missing_ok=True)
+        TASKS.finish(task_id, req.stage, text=text)
+        return text
+
+    def _post_transcribe(self, req):
+        text = self._transcribed(req, "transcribe")
+        self._json(200, {"text": text, "lang": "en", "task_id": req.task_id})
+
+    def _post_turn(self, req):
+        text = self._transcribed(req, "output")
+        data, query, task_id = req.data, req.query, req.task_id
+        req.stage = "process"
+        TASKS.start(task_id, req.stage, text=text)
+        reply = respond(text, task_id=task_id)
+        TASKS.check(task_id)
+        TASKS.finish(task_id, req.stage, response=reply)
+        result = {"input": text, "response": reply, "lang": "en", "task_id": task_id}
+        if query.get("speak", ["1"])[0] not in {"0", "false", "no"}:
+            req.stage = "tts"
+            TASKS.start(task_id, req.stage, text=reply)
+            audio = synthesize(reply, task_id)
+            result.update(tts_urls(audio))
+            if OUTPUT_MODE == "native":
+                result["audio_ogg_path"] = str(transcode_ogg(audio, task_id))
+            TASKS.finish(task_id, req.stage, audio_url=result["audio_url"])
+            _output(task_id, result, data, query)
+        else:
+            TASKS.skip(task_id, "tts", reason="speak=false")
+            TASKS.skip(task_id, "output", reason="speak=false")
+        self._json(200, result)
+
+    GET_ROUTES = {
+        "/health": _get_health,
+        "/timers": _get_timers,
+        "/memory": _get_memory,
+        "/context": _get_context,
+        "/commands": _get_commands,
+        "/models": _get_models,
+        "/tasks": _get_tasks,
+    }
+    # (pattern, handler): the groups are passed to the handler. Anything else gets the index.
+    GET_PATTERNS = [(re.compile(r"/tts/(.*)", re.DOTALL), _get_tts)]
+    POST_ROUTES = {
+        "/task/cancel": _post_task_cancel,
+        "/task/start": _post_task_start,
+        "/task/output": _post_task_output,
+        "/reset": _post_reset,
+        "/process": _post_process,
+        "/timers/stop": _post_timers_stop,
+        "/announce": _post_announce,
+        "/speak": _post_speak,
+        "/answer": _post_answer,
+        "/transcribe": _post_transcribe,
+        "/turn": _post_turn,
+    }
+    # Their body is audio, not JSON.
+    RAW_BODY_ROUTES = {"/transcribe", "/turn"}
 
     def log_message(self, fmt, *args):
         print(json.dumps({"time": self.log_date_time_string(), "client": self.client_address[0],
@@ -838,19 +826,17 @@ def main():
     housekeeping.start(DATA_DIR, TTS_DIR, TASKS.history)
     skills.set_announcer(announce)
     # The conversation survives restarts unless HISTORY_FILE is "off".
-    history_file = os.environ.get("HISTORY_FILE", str(DATA_DIR / "conversation.json")).strip()
+    history_file = env_str("HISTORY_FILE", str(DATA_DIR / "conversation.json"))
     if history_file.lower() not in ("", "off", "0", "none"):
         processor.load_history(history_file)
     processor.start_idle_watch()
     timers.start(DATA_DIR / "timers.json",
-                 synthesize=lambda text, task_id: synthesize(text, "en", task_id),
+                 synthesize=synthesize,
                  url_for=lambda path: tts_urls(path)["audio_url"])
     music.start(DATA_DIR, TTS_DIR, url_for=lambda path: tts_urls(path)["audio_url"])
     skills.load_modules()
     print(f"voice commands: {', '.join(skills.names())}", flush=True)
     FAST_TTS.warm()
-    if voice_live_enabled():
-        LIVE_TURNS.warm()
     if MONITOR_ENABLED:
         tests = TestPipeline(TASKS, transcribe=transcribe_audio, respond=respond,
                              synthesize=synthesize, urls=tts_urls, player=PLAYER, data_dir=DATA_DIR)
@@ -861,7 +847,7 @@ def main():
                                                         reset=reset_history))
         print(f"monitor listening on {MONITOR_HOST}:{monitor.server_port}", flush=True)
     server = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), Handler)
-    if PLAYER_ENABLED and PLAYER.available():
+    if cast.ENABLED and PLAYER.available():
         threading.Thread(target=PLAYER.warm, name="cast-warm", daemon=True).start()
     print(f"processor listening on {LISTEN_HOST}:{LISTEN_PORT}", flush=True)
     server.serve_forever()

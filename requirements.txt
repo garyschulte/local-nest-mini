@@ -1,4 +1,3 @@
 mitmproxy==12.3.0
 pychromecast==14.0.10
-websocket-client==1.9.2
 pydora==2.3.2
