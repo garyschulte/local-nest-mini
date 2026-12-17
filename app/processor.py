@@ -15,19 +15,20 @@ from . import conversation, llm, skills, speech, web_tools
 
 
 # The system prompt is config/system-prompt.md: compose mounts config/ at
-# /config, so an edit applies from the next question, with no restart. The
-# image carries a copy for when the mount is missing. SYSTEM_PROMPT_FILE names
-# another file.
+# /app/config, so an edit applies from the next question, with no restart.
+# Without the mount the image's own copy there is used. SYSTEM_PROMPT_FILE
+# names another file.
 PROJECT_DIR = Path(__file__).resolve().parent.parent
-DEFAULT_PROMPT_FILE = "/config/system-prompt.md"
 BUNDLED_PROMPT_FILE = PROJECT_DIR / "config" / "system-prompt.md"
 FALLBACK_PROMPT = "You are a voice assistant. Write only plain text suitable for speaking aloud.\n"
 _prompt = {"stamp": None, "text": None}
 
 
 def prompt_file() -> Path:
-    configured = Path(env_str("SYSTEM_PROMPT_FILE") or DEFAULT_PROMPT_FILE)
-    return configured if configured.is_file() else BUNDLED_PROMPT_FILE
+    configured = env_str("SYSTEM_PROMPT_FILE")
+    if configured and Path(configured).is_file():
+        return Path(configured)
+    return BUNDLED_PROMPT_FILE
 
 
 def system_prompt() -> str:

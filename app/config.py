@@ -27,8 +27,8 @@ Shared settings:
 
 Live settings:
 
-    A settings file (SETTINGS_FILE, default /config/settings.env; compose
-    mounts ./config there) overrides the environment for the names in LIVE,
+    A settings file (SETTINGS_FILE, default /app/config/settings.env;
+    compose mounts ./config at /app/config) overrides the environment for the names in LIVE,
     while the services run. It has the same KEY=VALUE lines as .env. watch()
     rereads it when it changes; on_change(fn) registers a function that
     rebuilds a module's constants from the readers above, and runs it after
@@ -49,7 +49,7 @@ import time
 TRUTHY = frozenset({"1", "true", "yes", "on"})
 FALSY = frozenset({"0", "false", "no", "off"})
 DEFAULT_DATA_DIR = "data"
-DEFAULT_SETTINGS_FILE = "/config/settings.env"
+DEFAULT_SETTINGS_FILE = "/app/config/settings.env"
 
 # Settings the running services pick up from the settings file. Each is read at
 # the point of use, or by a module's on_change function.

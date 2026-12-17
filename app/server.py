@@ -41,7 +41,6 @@ TTS_DIR.mkdir(parents=True, exist_ok=True)
 
 STT_MODEL = env_path("STT_MODEL", "/app/models/stt/futo-base.en.bin")
 WHISPER_BIN = env_path("WHISPER_BIN", "/usr/local/bin/whisper-cli")
-WHISPER_GPU_BIN = env_str("WHISPER_GPU_BIN")
 # Optional resident whisper.cpp server (keeps the model loaded and the GPU warm).
 # When it fails, transcription falls back to the CLI binaries above.
 WHISPER_SERVER_URL = env_str("WHISPER_SERVER_URL").rstrip("/")
@@ -98,7 +97,7 @@ def _stop_process(proc) -> None:
             pass
 
 
-def _run(cmd, *, timeout, stdin=None, task_id=None, memory=None, gpu=False):
+def _run(cmd, *, timeout, stdin=None, task_id=None, memory=None):
     TASKS.check(task_id)
     argv = [str(part) for part in cmd]
     if not task_id and memory is None:
@@ -116,7 +115,7 @@ def _run(cmd, *, timeout, stdin=None, task_id=None, memory=None, gpu=False):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
-    peak = ProcessPeak(proc.pid, gpu=gpu) if memory is not None else None
+    peak = ProcessPeak(proc.pid) if memory is not None else None
     TASKS.register_process(task_id, proc)
     try:
         if stdin is not None:
@@ -248,16 +247,7 @@ def transcribe_audio(source: Path, task_id: str | None = None) -> str:
         args = ["-m", STT_MODEL, "-l", "en", "-t", STT_THREADS, "-nt", "-np",
                 "-bs", STT_BEAM_SIZE, "-bo", STT_BEST_OF,
                 "--audio-ctx", str(audio_ctx), "-f", wav]
-        result = None
-        if WHISPER_GPU_BIN:
-            try:
-                result = _run([WHISPER_GPU_BIN, *args], timeout=10, task_id=task_id,
-                              memory=memory, gpu=True)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-        if result is None or result.returncode:
-            memory = {} if task_id else None
-            result = _run([WHISPER_BIN, *args], timeout=300, task_id=task_id, memory=memory)
+        result = _run([WHISPER_BIN, *args], timeout=300, task_id=task_id, memory=memory)
         if result.returncode:
             raise RuntimeError(result.stderr.decode(errors="replace").strip() or "whisper failed")
         lines = []

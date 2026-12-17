@@ -76,10 +76,9 @@ RUN /opt/fast-tts/bin/pip install --no-cache-dir -r /app/requirements-fast-tts.t
  && /usr/local/bin/fast-tts-python -I -c "import numpy, soundfile, piper"
 ENV FAST_TTS_PYTHON=/usr/local/bin/fast-tts-python
 
+# CPU fallback when nest-stt is down.
 COPY --from=whisper-build /src/build-cpu/bin/whisper-cli /usr/local/bin/whisper-cli
-COPY --from=whisper-build /src/build-cuda/bin/whisper-cli /usr/local/bin/whisper-cuda
-ENV WHISPER_BIN=/usr/local/bin/whisper-cli \
-    WHISPER_GPU_BIN=/usr/local/bin/whisper-cuda
+ENV WHISPER_BIN=/usr/local/bin/whisper-cli
 # Resident server (start-stt.sh): keeps the model loaded and the GPU warm.
 COPY --from=whisper-build /src/build-cuda/bin/whisper-server /usr/local/bin/whisper-server
 # Hugging Face -> ggml converter matching this whisper.cpp release
@@ -90,7 +89,7 @@ COPY --from=whisper-build /src/samples/jfk.wav /opt/whisper/jfk.wav
 RUN mkdir -p /app/models/stt /app/.cache /data/streams /data/tts /data/logs
 
 COPY app /app/app
-# The default system prompt, used when compose's config/ mount is missing.
+# The default system prompt; compose mounts config/ over /app/config.
 COPY config/system-prompt.md /app/config/system-prompt.md
 COPY nest_relay.py /app/nest_relay.py
 COPY start-proxy.sh /app/start-proxy.sh

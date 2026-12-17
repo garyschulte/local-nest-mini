@@ -55,12 +55,12 @@ def combine_usage(entries):
 
 
 class ProcessPeak:
-    """Sample Linux process high-water RSS and per-client DRM VRAM."""
+    """Sample a Linux process's high-water RSS. Speech runs on the CPU, so the
+    VRAM figure is always 0 (the GPU work is in the resident nest-stt)."""
 
-    def __init__(self, pid, *, gpu=False):
+    def __init__(self, pid):
         self.path = Path("/proc") / str(pid)
-        self.gpu = gpu
-        self.metrics = {} if gpu else {"peak_vram_mib": 0}
+        self.metrics = {"peak_vram_mib": 0}
 
     def sample(self):
         try:
@@ -70,29 +70,6 @@ class ProcessPeak:
                     break
         except (OSError, ValueError):
             pass
-        if self.gpu:
-            self._sample_vram()
 
     def _peak(self, name, value):
         self.metrics[name] = max(self.metrics.get(name, 0), value)
-
-    def _sample_vram(self):
-        clients = {}
-        try:
-            entries = list((self.path / "fdinfo").iterdir())
-        except OSError:
-            return
-        for entry in entries:
-            try:
-                fields = dict(line.split(":", 1) for line in entry.read_text().splitlines()
-                              if ":" in line)
-                vram = (fields.get("drm-resident-vram") or fields.get("drm-memory-vram")
-                        or fields.get("drm-total-vram"))
-                if vram:
-                    client = (fields.get("drm-pdev"), fields.get("drm-client-id", entry.name))
-                    size = int(vram.split()[0])
-                    clients[client] = max(clients.get(client, 0), size)
-            except (OSError, ValueError):
-                continue
-        if clients:
-            self._peak("peak_vram_mib", sum(clients.values()) / 1024)

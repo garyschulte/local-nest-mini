@@ -26,10 +26,11 @@ x-runtime: &runtime
     # TZ in .env (e.g. TZ=America/Los_Angeles) overrides it.
     - /etc/localtime:/etc/localtime:ro
     - ./data:/data
-    # Live settings and the system prompt, reread on change: /config/settings.env
-    # and /config/system-prompt.md. The directory is mounted, not the files, so
+    # Live settings and the system prompt, reread on change: settings.env and
+    # system-prompt.md in /app/config, over the image's copy of the prompt.
+    # The directory is mounted, not the files, so
     # an editor that saves by replacing a file still works.
-    - ./config:/config:ro
+    - ./config:/app/config:ro
     - ./proxy-config:/app/proxy-config
     - ./models/stt:/app/models/stt:ro
     - ./models/fast-tts:/app/models/fast-tts:ro
@@ -62,9 +63,8 @@ services:
       TTS_DIR: /data/tts
       STT_MODEL: ${STT_MODEL:-/app/models/stt/futo-base.en.bin}
       # Transcribe with nest-stt. If it is down, fall back to the CPU
-      # whisper-cli (a cold whisper-cuda process is slower than the CPU).
+      # whisper-cli (a cold CUDA process per request would be slower).
       WHISPER_SERVER_URL: http://127.0.0.1:8178
-      WHISPER_GPU_BIN: ""
       FAST_TTS_PYTHON: /usr/local/bin/fast-tts-python
       FAST_TTS_DIR: /app/models/fast-tts
       LISTEN_HOST: 0.0.0.0

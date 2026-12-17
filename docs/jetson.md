@@ -10,9 +10,9 @@ the router does the DNS redirection and `iptables` the port redirection.
 ## What the image contains
 
 - Python 3.12 (standalone build installed by uv; Ubuntu 20.04 only has 3.8).
-- whisper.cpp v1.9.6: `whisper-server` and `whisper-cuda` for the Volta GPU
-  (sm_72, `GGML_CUDA_NO_VMM`), and `whisper-cli` for the Carmel CPU
-  (`armv8.2-a+fp16`). v1.9.6 is verified with nvcc 11.4.315. Re-verify before
+- whisper.cpp v1.9.6: `whisper-server` for the Volta GPU (sm_72,
+  `GGML_CUDA_NO_VMM`), and `whisper-cli` for the Carmel CPU
+  (`armv8.2-a+fp16`) as the fallback when `nest-stt` is down. v1.9.6 is verified with nvcc 11.4.315. Re-verify before
   bumping it, because newer ggml may need CUDA 12 headers.
 - Transcription goes to the resident `whisper-server` (the `nest-stt` service),
   which keeps the model on the GPU. A fresh GPU process costs about 4 s of
@@ -283,8 +283,10 @@ docker compose -f compose.jetson.yml up -d
 ```
 
 Most of the settings you tune can instead change with no restart at all, in
-`config/settings.env`. Compose mounts `config/` at `/config`, and
-`nest-assistant` and `nest-s3` check the file every two seconds:
+`config/settings.env`. Compose mounts `config/` at `/app/config` in every
+container, so `docker compose exec nest-assistant ls config` lists the same
+files as `ls config` on the host. `nest-assistant` and `nest-s3` check the file
+every two seconds:
 
 ```sh
 cp config/settings.env.example config/settings.env
@@ -342,7 +344,8 @@ the search settings, are added after it in code.
 
 A file that is empty or unreadable is ignored: the assistant keeps the last
 prompt it loaded, and logs `system_prompt_unreadable` once. The image also
-carries a copy, used if `config/` is not mounted. Point `SYSTEM_PROMPT_FILE` in
+carries a copy in `/app/config`, which the mount hides; it is used only if
+`config/` is not mounted. Point `SYSTEM_PROMPT_FILE` in
 `.env` at another file to use that instead.
 
 The prompt is tracked in git, unlike `settings.env`, so your changes show up in
@@ -622,9 +625,9 @@ Per voice turn, `gemma4:e4b` loaded and warm:
 | LLM | ~1.9 s | ~0.5 s generation at ~18 tok/s; rest is Ollama overhead and history |
 | TTS | ~0.3 s | Piper, ~0.1 s per second of audio |
 
-STT was 8 s before the resident server; a cold `whisper-cuda` process spends
-~1.7 s on CUDA context setup and ~2.3 s on first-run cuBLAS/kernel load, which
-is why it was slower than CPU.
+STT was 8 s before the resident server; a cold CUDA whisper process per
+request spends ~1.7 s on CUDA context setup and ~2.3 s on first-run
+cuBLAS/kernel load, which is why it was slower than CPU and is no longer used.
 
 Model selection, measured with `host/bench-ollama.sh`: `gemma4:e4b` is the best
 capability/latency trade-off. `gemma4:e2b-it-q8_0` is ~0.5 s faster per answer
@@ -1412,9 +1415,9 @@ speaker.
 ### Transcription is slow
 
 Check `nest-stt` logged `whisper-server ready and warm` and that
-`nest-assistant` is not logging `whisper_server_failed`. Confirm
-`WHISPER_SERVER_URL` is set and `WHISPER_GPU_BIN` is empty — a cold
-`whisper-cuda` process per request is slower than CPU.
+`nest-assistant` is not logging `whisper_server_failed`; while `nest-stt` is
+down, every request falls back to the slower CPU `whisper-cli`. Confirm
+`WHISPER_SERVER_URL` is set.
 
 `tegrastats` shows GR3D load during a request. Also check `sudo nvpmodel -q`
 reports mode 0; `jetson_clocks` resets on reboot.
