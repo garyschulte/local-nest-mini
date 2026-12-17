@@ -9,6 +9,7 @@ import threading
 import time
 
 from .config import env_str
+from .log import event
 from .piper_names import DEFAULT_PIPER_VOICE, piper_name
 from .tasks import TaskCancelled
 
@@ -33,6 +34,7 @@ class FastTTS:
         # Requests cancelled while the worker was speaking them: id -> output path.
         # Their late replies are skipped and their audio deleted.
         self.abandoned = {}
+        self.missing = set()  # voices asked for but not installed, logged once
 
     def model(self):
         """The engine that speaks, as the running worker reported it."""
@@ -145,8 +147,15 @@ class FastTTS:
             check()
             if not result.get("ok"):
                 raise RuntimeError(result.get("error", "Speech generation failed"))
-            if not voice and result.get("engine"):
-                self.engines["en"] = result["engine"]  # the voice that really spoke
+            spoke = str(result.get("engine") or "")
+            if not voice and spoke:
+                self.engines["en"] = spoke  # the voice that really spoke
+            wanted = piper_name(voice or piper_voice())
+            if spoke.startswith("Piper / ") and spoke[8:] != wanted and wanted not in self.missing:
+                # The worker falls back to its own voice when files are missing.
+                self.missing.add(wanted)
+                event("piper_voice_missing", voice=wanted, used=spoke[8:],
+                      fix="download it: see 'Which voice is answering' in docs/jetson.md")
             if not Path(output).is_file():
                 raise RuntimeError("Speech worker returned no audio file")
             return result

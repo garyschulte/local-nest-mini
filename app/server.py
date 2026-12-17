@@ -549,8 +549,16 @@ class Handler(BaseHTTPRequestHandler):
             "output_mode": OUTPUT_MODE,
             "native_template": OUTPUT_MODE != "native" or NATIVE_TEMPLATE.is_file(),
         }
+        # The live settings file: whether it is seen, and which names it sets
+        # (names only), plus the voices a skill reply would use.
+        settings = {"file": str(config.settings_file()),
+                    "found": config.settings_file().is_file(),
+                    "overridden": config.overridden(),
+                    "voice": FAST_TTS.model(),
+                    "skill_voice": skills.VOICE if skills.own_voice() else None,
+                    "skill_pitch": skills.PITCH}
         self._json(200 if all(checks.values()) else 503,
-                   {"ok": all(checks.values()), "checks": checks})
+                   {"ok": all(checks.values()), "checks": checks, "settings": settings})
 
     def _get_timers(self):
         now = timers.TIMERS.clock()
@@ -734,7 +742,9 @@ class Handler(BaseHTTPRequestHandler):
         remember_speaker(task_id, speaker)
         # Speaker turns stream: the first sentence is the native reply and
         # later ones play over Cast (music is held until the reply ends).
-        if OUTPUT_MODE == "native" and data.get("native_ack") is True:
+        # native_ack comes only from nest-s3, which always needs the native
+        # clip, so this does not depend on OUTPUT_MODE.
+        if data.get("native_ack") is True:
             req.stage = "process"
             self._json(200, STREAMS.start(task_id, text, speaker=speaker, cast=_cast_ready()))
             return

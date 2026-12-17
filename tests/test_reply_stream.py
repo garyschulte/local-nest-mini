@@ -240,7 +240,7 @@ class ReplyStreamTests(unittest.TestCase):
         with patch.object(server, 'TASKS', self.store), \
              patch.object(server, 'STREAMS', manager), \
              patch.object(server, 'DATA_DIR', self.root), \
-             patch.object(server, 'OUTPUT_MODE', 'native'), \
+             patch.object(server, 'OUTPUT_MODE', 'cast'), \
              patch.object(server.cast, 'ENABLED', True), \
              patch.object(server.PLAYER, 'available', return_value=True), \
              serving(server.Handler) as http:
@@ -251,6 +251,8 @@ class ReplyStreamTests(unittest.TestCase):
                 first = post('/answer', {'text': 'hello', 'lang': 'en', 'native_ack': True})
                 self.assertTrue(first['streaming'])
                 self.assertEqual(first['response'], 'First.')
+                # nest-s3 needs the native clip whatever OUTPUT_MODE says.
+                self.assertIn('audio_ogg_path', first)
                 self.assertFalse(gate.is_set())
                 self.player.play.assert_not_called()
                 ack = post('/task/output', {'task_id': first['task_id'], 'bytes': 123})

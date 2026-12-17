@@ -189,11 +189,12 @@ def reload(path=None) -> set:
         if stamp == _stamp:
             return set()
         values = {}
+        unreadable = None
         if stamp is not None:
             try:
                 values = parse_settings(path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError):
-                values = {}
+            except (OSError, UnicodeDecodeError) as exc:
+                values, unreadable = {}, exc
         _stamp = stamp
         overlay = {name: value for name, value in values.items() if name in LIVE}
         ignored = sorted(set(values) - LIVE)
@@ -202,6 +203,8 @@ def reload(path=None) -> set:
         _overlay = overlay
         listeners = list(_listeners) if changed else []
     from .log import event, failure  # log imports this module
+    if unreadable is not None:
+        failure("settings_unreadable", unreadable)
     if changed or ignored:
         # Names only: values can say where the house is.
         event("settings_reloaded", file=str(path), changed=sorted(changed), ignored=ignored)

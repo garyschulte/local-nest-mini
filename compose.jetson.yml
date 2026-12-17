@@ -70,6 +70,9 @@ services:
       FAST_TTS_DIR: /app/models/fast-tts
       LISTEN_HOST: 0.0.0.0
       LISTEN_PORT: "8099"
+      # Replies go back through the speaker's own Assistant stream (nest-s3).
+      # Set here, not in .env: it must match nest-proxy below.
+      OUTPUT_MODE: native
       # Conversation memory. Trimming in chunks keeps the LLM's prompt cache
       # valid; a rolling window would void it every turn. See docs/jetson.md.
       HISTORY_LIMIT: ${HISTORY_LIMIT:-50}

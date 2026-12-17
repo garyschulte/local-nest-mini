@@ -64,6 +64,18 @@ class ResidentTTSTests(unittest.TestCase):
         result = self.client.synthesize("Speech.", self.root / "b.wav", voice="en_US-lessac-medium")
         self.assertEqual(result["voice"], "en_US-lessac-medium")
 
+    def test_a_voice_that_is_not_installed_is_logged_once(self):
+        worker = self.root / "fallback.py"
+        worker.write_text(WORKER.replace('"engine": "Piper"', '"engine": "Piper / en_GB-alba-medium"'))
+        client = FastTTS(sys.executable, self.root, worker=worker)
+        self.addCleanup(client.close)
+        with patch("app.fast_tts.event") as event:
+            client.synthesize("Speech.", self.root / "a.wav", voice="EN_US-lessac-medium")
+            client.synthesize("Speech.", self.root / "b.wav", voice="en_US-lessac-medium")
+        event.assert_called_once()
+        self.assertEqual(event.call_args.kwargs["voice"], "en_US-lessac-medium")
+        self.assertEqual(event.call_args.kwargs["used"], "en_GB-alba-medium")
+
     def test_a_changed_piper_voice_reaches_the_running_worker(self):
         with patch.dict("os.environ", {"PIPER_VOICE": "en_GB-alba-medium"}):
             self.client.warm()
