@@ -4,8 +4,8 @@ Tested target: AGX Xavier 32 GB, L4T R35 / JetPack 5, CUDA 11.4, Ubuntu 20.04,
 against a Nest Audio (cast firmware 3.78.540761).
 
 `Containerfile.jetson` builds on NVIDIA's `l4t-cuda:11.4.19` images and
-`compose.jetson.yml` runs the stack standalone: no local-infra, and no ARP/DNS
-network helper, because the router does the DNS redirection.
+`compose.jetson.yml` runs the stack. There is no network helper on the host:
+the router does the DNS redirection and `iptables` the port redirection.
 
 ## What the image contains
 
@@ -977,19 +977,21 @@ logged.
 
 Piper names can be written in any case
 (`EN_US-lessac-medium` works). To use another voice, fetch it with the TTS
-models (only missing files are downloaded). The download doesn't read `.env`,
-so pass the voice in:
+models (only missing files are downloaded). The download reads `PIPER_VOICE`,
+`SKILL_VOICE` and `PIPER_EXTRA_VOICES` from `config/settings.env`, but not from
+`.env`; for a voice named only in `.env`, pass it in:
 
 ```sh
-docker run --rm -e SKILL_VOICE=en_US-lessac-medium -v "$PWD:/repo" localhost/local-nest-mini:jetson \
+docker run --rm -v "$PWD:/repo" localhost/local-nest-mini:jetson \
   fast-tts-python -I /repo/host/download-fast-tts.py
+# or: docker run --rm -e SKILL_VOICE=en_US-lessac-medium -v "$PWD:/repo" ...
 ```
 
 A Piper `SKILL_VOICE` is fetched along with `PIPER_VOICE`.
 `PIPER_EXTRA_VOICES` (comma list, empty by default) chooses extra Piper voices
-to fetch. If a skill voice's files are missing, skills quietly use the
-default voice. The task's `tts` engine in the monitor names the
-voice used.
+to fetch. If a voice's files are missing, Piper uses the voice it started
+with, and the log shows a `piper_voice_missing` event naming the voice to
+download. The task's `tts` engine in the monitor names the voice used.
 
 ### Weather
 

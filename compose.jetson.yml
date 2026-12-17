@@ -1,6 +1,5 @@
-# Standalone stack for an NVIDIA Jetson (JetPack 5), e.g. AGX Xavier.
-# Unlike compose.yml it does not need local-infra and has no ARP/DNS helper:
-# the router's DNS points the Nest's Google hostnames at this machine.
+# The stack for an NVIDIA Jetson (JetPack 5), e.g. AGX Xavier. The router's DNS
+# points the Nest's Google hostnames at this machine.
 #
 #   docker compose -f compose.jetson.yml up -d --build
 #

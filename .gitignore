@@ -1,5 +1,4 @@
 # Local config, secrets, runtime output
-config.env
 .env
 config/settings.env
 proxy-config/
@@ -7,8 +6,6 @@ data/
 *.jsonl
 *.log
 *.mitm
-proxy.pid
-network-helper.stop
 
 # Binaries, models, environments
 bin/

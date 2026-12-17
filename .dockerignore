@@ -11,15 +11,8 @@ bin
 **/*.pyc
 data
 proxy-config
-config.env
 config/settings.env
 *.mitm
 *.jsonl
 *.log
-proxy.pid
-network-helper.stop
-models/ru/*.safetensors
-models/ru/tokenizer.model
 models/stt/*.bin
-models/voices/*.safetensors
-models/voices/*.wav

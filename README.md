@@ -1,33 +1,20 @@
 # local-nest-mini
 
-Managed by `~/Projects/Misc/local-infra/`, under `services/local-nest-mini/`.
-The former `~/Projects/Hardware/local-nest-mini` path is a compatibility symlink.
-The shared HTTP gateway routes this Nest’s port 80 traffic to the existing local
-proxy on 18081; the helper retains its device-only port 443 bridge and DNS/ARP/NDP
-rules. Its `--shared-http` flag prevents a competing port 80 listener.
-Monitor: **http://kitkat-pc/nest/**. Port 80 ownership and startup live in
-local-infra; `local-nest-mini.service` requires `local-infra-gateway.service`.
+Google Nest speakers answered by a local NVIDIA Jetson instead of Google.
+Nothing is forwarded to Google: speech recognition, the language model and
+speech run on the Jetson (tested on an AGX Xavier 32 GB with Nest Audio
+speakers, JetPack 5 / CUDA 11.4).
 
-A Nest Mini answered by this PC instead of Google. Nothing is forwarded to Google.
-
-> **Branch `jetson-l4t`.** This branch adds a standalone Docker deployment for an
-> NVIDIA Jetson (JetPack 5 / CUDA 11.4), tested on an AGX Xavier 32 GB against a
-> Nest **Audio**: `Containerfile.jetson`, `compose.jetson.yml`, GPU transcription
-> via a resident whisper-server, and a template-capture profile. It replaces the
-> ARP/NDP helper with router-side DNS plus host `iptables` rules. See
-> **[docs/jetson.md](docs/jetson.md)** for setup, the host prerequisites that
-> live outside this repo, and troubleshooting, and
-> **[docs/nest-audio-offline.md](docs/nest-audio-offline.md)** for what a Nest
-> Audio needs in order to boot with nothing forwarded to Google. Most tuning
-> settings, and the system prompt (`config/system-prompt.md`), can change
-> without a restart in `config/` (see
-> [Changing settings while it runs](docs/jetson.md#changing-settings-while-it-runs)).
-> The sections below describe the
-> original local-infra/Podman deployment.
+**[docs/jetson.md](docs/jetson.md)** covers setup, the host prerequisites
+that live outside this repo (router DNS, `iptables`, NTP, Ollama), running,
+capturing the reply template, and troubleshooting.
+**[docs/nest-audio-offline.md](docs/nest-audio-offline.md)** covers what a
+Nest Audio needs in order to boot with nothing forwarded to Google.
 
 ```
-Nest Mini
-  │  DNS + ARP/NDP redirected to the PC (nest_network_helper.py)
+Nest speaker
+  │  router DNS points Google's hostnames at the Jetson; iptables redirects
+  │  the speaker's 443/80 to the proxy
   ▼
 mitmproxy + nest_relay.py   local token and connectivity replies, other Google traffic blocked
   │  assistant-s3-pa.googleapis.com
@@ -35,63 +22,27 @@ mitmproxy + nest_relay.py   local token and connectivity replies, other Google t
 app/s3_server.py            mic audio in, end of speech detected, native reply out
   │
   ▼
-app/server.py               Whisper STT → app/processor.py → TTS
+app/server.py               Whisper STT → app/processor.py (LLM, skills) → Piper TTS
 ```
 
-## Setup (local-infra / Podman)
+`Containerfile.jetson` builds the image and `compose.jetson.yml` runs it:
+`nest-stt` (resident GPU whisper-server), `nest-assistant` (pipeline and
+monitor), `nest-s3` (the speaker's voice endpoint) and `nest-proxy`.
 
-The application runs as three rootless Podman containers in local-infra's
-**top-level `compose.yml`**: `nest-assistant` (including the monitor), `nest-s3`
-(native TLS/HTTP2 voice endpoint), and `nest-proxy`. Each uses host networking
-so Cast multicast, LAN audio downloads, the host gateway and loopback connections
-keep their existing addresses. The image owns Python and speech dependencies;
-models, device captures and configuration are mounted from this checkout.
-The small root `local-nest-network.service` runs only the standard-library
-DNS/ARP/NDP/firewall helper on the host. It has no dependency on `.venv` or Torch.
+Settings: secrets and settings read once at start-up live in `.env`, applied
+with `docker compose -f compose.jetson.yml up -d`. Most tuning settings, and
+the system prompt (`config/system-prompt.md`), can change while the stack runs,
+in `config/` (see
+[Changing settings while it runs](docs/jetson.md#changing-settings-while-it-runs)).
 
-1. Retain `config.env`, `.env`, `proxy-config/`, `data/native-template.bin`,
-   `data/native-nospeech.bin`, `data/offline-account-ids.json`, `models/stt/futo.bin`
-   and the five speech assets in `models/fast-tts/`. These private local assets
-   are not included in Git or the image build context. Keep `PC_IP` and
-   `PUBLIC_BASE_URL` reachable from the Nest (currently port 8099 on the PC's LAN IP).
-2. From local-infra run `bash scripts/install-nest.sh`. It builds the runtime
-   image, starts the top-level Compose project and enables the user unit
-   `local-infra-compose.service`. The Compose provider uses a managed Python;
-   on a different machine set `COMPOSE_PYTHON` to a stable Python 3.12+ interpreter
-   before running `bash scripts/setup-compose.sh`.
-3. Once the containers are healthy, run `sudo bash scripts/install-nest-network.sh`
-   from local-infra. This verifies the endpoints, disables the old
-   `local-nest-mini.service`, and enables the host-only network helper.
-   If the old service is still running, stop it before step 2 to release its ports.
-4. Open **http://kitkat-pc/nest/**. The Nest should reconnect automatically;
-   replug it if it retains a failed connection from the migration.
+Tests run in the image:
 
-From local-infra: `podman compose ps`, `podman compose logs -f`, or
-`./scripts/compose.sh up -d --build`. `make start|stop|restart|status` includes
-the Compose user unit; `make nest-logs` follows the Nest containers. Building
-`nest-assistant` also builds the shared image for the proxy and S3 services.
-A healthy S3 dependency is checked with TLS and HTTP/2 before the proxy starts.
-The existing gateway continues to own port 80 and forward `/nest/` to 53412.
+```sh
+docker run --rm -v "$PWD":/src -w /src localhost/local-nest-mini:jetson \
+  python3 -m unittest discover -s tests
+```
 
-The `runtime` image target speaks with Piper on the CPU.
-Legacy host setup scripts and `run.sh` remain for standalone installs; do not
-start that full host supervisor alongside the Compose stack.
-
-Tests: `.venv/bin/python -m unittest discover -s tests`. The host `.venv` is
-optional for development and is no longer used by the running assistant.
-
-The Nest can be offline when the service starts. The helper discovers its address
-by `NEST_MAC` using the interface's neighbor cache and observed ARP/IPv4 traffic,
-and sends Cast mDNS discovery queries while it is missing. It verifies the MAC
-reported by the device every five seconds before enabling redirection. `NEST_IP`
-is an optional initial hint and can be empty. Address changes update a temporary
-nft set and `data/nest-address.json`; the shared gateway reads that verified lease
-for each connection. Both expire after twenty seconds without refresh. Firewall
-permissions match the Nest's MAC rather than its changing IP. Reconnects and DHCP
-changes need no configuration edits or service restarts; the assistant and proxy
-stay running. A different device claiming an old IP fails identity verification.
-
-Tasks: http://127.0.0.1:53412 (also available through the shared `/nest/` gateway).
+The monitor is at `http://<jetson>:53412`.
 
 The monitor’s **Test** button creates a browser test pipeline. Click the microphone
 to record, then stop to transcribe and generate a reply. At the final step,
@@ -111,14 +62,14 @@ returns the empty native reply as soon as query audio arrives without preceding
 hotword audio, while the upload is still open. Such turns skip speech detection,
 STT, LLM generation, TTS and Cast. Start each new request with “Hey Google”.
 
-The processor sends the transcript and Laylo's voice instructions to the configured
-API, then passes the assistant's reply to local TTS
+The processor sends the transcript and the system prompt
+(`config/system-prompt.md`) to the configured API, then passes the assistant's reply to local TTS
 and the selected playback transport. All Nest, HTTP and browser test requests
 share one conversation, retaining the latest 50 user/assistant messages (25 full
 exchanges). Older messages are dropped as new ones arrive; each API request
 includes at most 50 conversation messages plus the system instructions. Concurrent
-turns are processed in order. History lives in memory and resets on service
-restart. Failed requests and spoken error messages are not saved in history. STT
+turns are processed in order. History is saved to `data/conversation.json`
+and survives restarts (`HISTORY_FILE=off` keeps it in memory only). Failed requests and spoken error messages are not saved in history. STT
 and TTS remain local; transcripts go to your configured LLM provider. If generation
 fails, the reply becomes “Sorry, I couldn't generate an answer. The error was: …”
 with the error message, and continues through TTS and playback.
@@ -220,39 +171,20 @@ after `TTS_KEEP_HOURS` (6), per-turn request captures in `data/streams` after
 pipeline history after `HISTORY_KEEP_DAYS` (30), and logs over `LOG_MAX_MB`
 (20) are moved to `<name>.1`. `0` turns a rule off.
 
-For offline Cast playback, run `bash host/setup-cast.sh` once to cache the public
-receiver SDK, then restart. The proxy serves a local WAV receiver at the Nest's
+For offline Cast playback, run `bash host/setup-cast.sh` once on the Jetson to
+cache the public receiver SDK, then restart the containers. The proxy serves a local WAV receiver at the Nest's
 default receiver URL; other Google requests stay blocked. No receiver assets
 are downloaded at runtime.
 
-Speech is **Piper** (`PIPER_VOICE`, default `en_GB-alba-medium`), English only.
-Run `bash host/setup-fast-tts.sh` to prepare the separate CPU environment and
-download the voice, then restart the service. The voice warms up at startup and
-stays resident across requests. `FAST_TTS_THREADS`, `FAST_TTS_PYTHON`, and
+Speech is **Piper** (`PIPER_VOICE`, default `en_GB-alba-medium`), English only,
+in a separate CPU environment inside the image. Download the voices with
+`host/download-fast-tts.py` (see [Setup](docs/jetson.md#setup)). The voice
+warms up at startup and stays resident across requests. `FAST_TTS_THREADS`, `FAST_TTS_PYTHON`, and
 `FAST_TTS_DIR` override the thread count, interpreter, and asset directory.
-Requests are serialized; cancellation stops the active worker and the next
-request starts a fresh one. Sentence streaming uses the same resident worker.
+Requests are serialized; a cancelled request keeps the worker loaded and its
+late reply is discarded. Sentence streaming uses the same resident worker.
 Runtime inference is offline and uses no GPU. Each TTS task reports the voice
 that spoke and its timing. Square-bracket sound tags an LLM may emit
 (`[laughter]`) are removed before synthesis.
-
-Local-infra Compose builds the Piper environment and mounts local model assets
-read-only.
-
-### Optional Vulkan transcription
-
-From local-infra, use the overlay for the assistant container on a machine with a
-Vulkan-capable AMD GPU.
-
-```sh
-NEST_WHISPER_RENDER_DEVICE=/dev/dri/renderD128 \
-  ./scripts/compose.sh -f services/local-nest-mini/compose.vulkan.yml \
-  up -d --build nest-assistant
-```
-
-Check `/dev/dri/by-path/` for the render node of the intended GPU. The overlay
-uses the same local Whisper model and retries the CPU binary on Vulkan failure.
-Pass the overlay on subsequent Compose reconciliations to keep using the Vulkan
-image. The standard systemd unit uses the base Compose file.
 
 License: GPL-3.0, see `LICENSE`.
