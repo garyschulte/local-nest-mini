@@ -469,6 +469,11 @@ class CommandTests(Harness):
             self.assertEqual(self.say("play pandora"), music.NOT_SET_UP)
             self.assertIsNone(skills.handle("play jazz radio"))
 
+    def test_cast_off_is_named(self):
+        with patch.object(music, "USER", "u"), patch.object(music, "PASSWORD", "p"), \
+                patch.object(music.player, "ENABLED", False):
+            self.assertEqual(self.say("play pandora"), music.NO_CAST)
+
 
 if __name__ == "__main__":
     unittest.main()

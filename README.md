@@ -29,11 +29,10 @@ app/server.py               Whisper STT → app/processor.py (LLM, skills) → P
 `nest-stt` (resident GPU whisper-server), `nest-assistant` (pipeline and
 monitor), `nest-s3` (the speaker's voice endpoint) and `nest-proxy`.
 
-Settings: secrets and settings read once at start-up live in `.env`, applied
-with `docker compose -f compose.jetson.yml up -d`. Most tuning settings, and
-the system prompt (`config/system-prompt.md`), can change while the stack runs,
-in `config/` (see
-[Changing settings while it runs](docs/jetson.md#changing-settings-while-it-runs)).
+Settings: secrets in `.env`, everything else in `config/settings.env` (start
+from `config/settings.env.example`). Most settings, and the system prompt
+(`config/system-prompt.md`), apply while the stack runs; the rest on
+`docker compose -f compose.jetson.yml up -d` (see [Settings](docs/jetson.md#settings)).
 
 Tests run in the image:
 

@@ -544,6 +544,7 @@ class Handler(BaseHTTPRequestHandler):
         settings = {"file": str(config.settings_file()),
                     "found": config.settings_file().is_file(),
                     "overridden": config.overridden(),
+                    "pending": config.pending(),
                     "voice": FAST_TTS.model(),
                     "skill_voice": skills.VOICE if skills.own_voice() else None,
                     "skill_pitch": skills.PITCH}

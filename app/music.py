@@ -804,6 +804,12 @@ def start(data_dir, audio_dir, url_for):
 # --- Voice commands -------------------------------------------------------------
 
 NOT_SET_UP = "Music isn't set up: there's no Pandora login in the settings."
+NO_CAST = "Music isn't set up: Cast playback is off. Set PLAYER_ENABLED to 1 in the settings."
+
+
+def not_set_up():
+    """Why Pandora can't play: the missing login, or Cast turned off."""
+    return NOT_SET_UP if not (USER and PASSWORD) else NO_CAST
 NOTHING = "There's no music playing."
 NO_STATIONS = ("You don't have any stations yet. "
                "Say play and an artist or a song, like play Miles Davis, to start one.")
@@ -1019,7 +1025,7 @@ def _query(match, text):
               priority=skills.MEDIA + 20)
 def _stations(match, text):
     if not configured():
-        return NOT_SET_UP
+        return not_set_up()
     try:
         stations = [s for s in MUSIC.pandora.stations(fresh=True) if not getattr(s, "is_quickmix", False)]
     except Exception as exc:
@@ -1084,7 +1090,7 @@ def _library_count(match, text):
               priority=skills.MEDIA + 20)
 def _shuffle(match, text):
     if not configured():
-        return NOT_SET_UP
+        return not_set_up()
     try:
         stations = MUSIC.pandora.stations()
     except Exception as exc:
@@ -1104,7 +1110,7 @@ def _play_any(match, text):
             MUSIC.play(_speaker(), LibrarySource("your music", LIBRARY.everything(),
                                                  spoken="your music"))
             return "Shuffling your music library."
-        return NOT_SET_UP
+        return not_set_up()
     session = MUSIC.session(_speaker())
     if session is not None:
         session.resume()
@@ -1140,7 +1146,7 @@ def _station_for(name, *, create):
               priority=skills.MEDIA + 20)
 def _create(match, text):
     if not configured():
-        return NOT_SET_UP
+        return not_set_up()
     name = match.group("name") or match.group("name2")
     try:
         found = _station_for(name, create=True)
@@ -1243,7 +1249,7 @@ def _play_station(match, text):
     if source == "library":
         return f"I couldn't find {name} in your library." if library_ready() else NO_LIBRARY
     if not configured():
-        return NOT_SET_UP if source == "pandora" else None  # "play a game" is for the assistant.
+        return not_set_up() if source == "pandora" else None  # "play a game" is for the assistant.
     try:
         station = match_station(name, MUSIC.pandora.stations())
         if station is not None:

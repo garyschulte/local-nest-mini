@@ -6,7 +6,7 @@ host=${STT_SERVER_HOST:-127.0.0.1}
 port=${STT_SERVER_PORT:-8178}
 url="http://$host:$port"
 
-whisper-server --host "$host" --port "$port" -m "$STT_MODEL" -t "${STT_THREADS:-4}" -nt &
+whisper-server --host "$host" --port "$port" -m "${STT_MODEL:-/app/models/stt/futo-base.en.bin}" -t "${STT_THREADS:-4}" -nt &
 pid=$!
 trap 'kill -TERM "$pid" 2>/dev/null' INT TERM
 

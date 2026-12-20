@@ -3,10 +3,9 @@
 #
 #   docker compose -f compose.jetson.yml up -d --build
 #
-# Settings (LLM_*, PIPER_VOICE, ...) come from .env in this directory; after
-# changing .env, "up -d" recreates the containers (no rebuild). Many settings
-# can instead change while running, in config/settings.env (see
-# config/settings.env.example), which overrides .env for those names.
+# Settings: secrets in .env, everything else in config/settings.env (see
+# config/settings.env.example). Most settings apply while running; the rest
+# on "docker compose -f compose.jetson.yml up -d" (recreates, no rebuild).
 # The Nest connects on 443/80; the proxy listens on 18445/18081. Redirect them
 # for the Nest only, on the Jetson host, matching its MAC (see docs/jetson.md):
 #   sudo iptables -t nat -A PREROUTING -m mac --mac-source $NEST_MAC -p tcp --dport 443 -j REDIRECT --to-ports 18445
@@ -20,7 +19,13 @@ x-runtime: &runtime
   network_mode: host
   init: true
   restart: unless-stopped
-  env_file: .env
+  # Secrets in .env; all other settings in config/settings.env. Values set
+  # under a service's "environment:" below are wiring and win over both.
+  env_file:
+    - path: .env
+      required: false
+    - path: config/settings.env
+      required: false
   volumes:
     # The host's time zone, so "what time is it" and the model see local time.
     # TZ in .env (e.g. TZ=America/Los_Angeles) overrides it.
@@ -44,9 +49,7 @@ services:
     runtime: nvidia
     command: ["/app/start-stt.sh"]
     environment:
-      STT_MODEL: ${STT_MODEL:-/app/models/stt/futo-base.en.bin}
       STT_SERVER_PORT: "8178"
-      STT_THREADS: "4"
     mem_limit: 3g
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8178/health"]
@@ -61,7 +64,6 @@ services:
     environment:
       DATA_DIR: /data
       TTS_DIR: /data/tts
-      STT_MODEL: ${STT_MODEL:-/app/models/stt/futo-base.en.bin}
       # Transcribe with nest-stt. If it is down, fall back to the CPU
       # whisper-cli (a cold CUDA process per request would be slower).
       WHISPER_SERVER_URL: http://127.0.0.1:8178
@@ -70,15 +72,8 @@ services:
       LISTEN_HOST: 0.0.0.0
       LISTEN_PORT: "8099"
       # Replies go back through the speaker's own Assistant stream (nest-s3).
-      # Set here, not in .env: it must match nest-proxy below.
+      # Set here, so neither settings file can change it: it must match nest-proxy.
       OUTPUT_MODE: native
-      # Conversation memory. Trimming in chunks keeps the LLM's prompt cache
-      # valid; a rolling window would void it every turn. See docs/jetson.md.
-      HISTORY_LIMIT: ${HISTORY_LIMIT:-50}
-      HISTORY_KEEP: ${HISTORY_KEEP:-8}
-      HISTORY_IDLE_SECONDS: ${HISTORY_IDLE_SECONDS:-900}
-      HISTORY_SUMMARY: ${HISTORY_SUMMARY:-1}
-      HISTORY_IDLE_ACTION: ${HISTORY_IDLE_ACTION:-compact}
       MONITOR_ENABLED: "1"
       MONITOR_HOST: 0.0.0.0
       MONITOR_PORT: "53412"
@@ -125,13 +120,8 @@ services:
       ASSISTANT_ENABLED: "1"
       OUTPUT_MODE: native
       ALLOW_GOOGLE_UPSTREAM: "0"
-      # Pinned control-plane hosts a Nest needs at boot. Set these in .env;
-      # see "Pinned control-plane hosts" in docs/jetson.md.
-      #   BLACKHOLE_HOSTS=...   refuse at TCP instead of a forged certificate
-      #   PASSTHROUGH_ALWAYS=1  tunnel PASSTHROUGH_HOSTS to Google, undecrypted
-      BLACKHOLE_HOSTS: ${BLACKHOLE_HOSTS:-}
-      PASSTHROUGH_HOSTS: ${PASSTHROUGH_HOSTS:-play.googleapis.com}
-      PASSTHROUGH_ALWAYS: ${PASSTHROUGH_ALWAYS:-0}
+      # BLACKHOLE_HOSTS, PASSTHROUGH_HOSTS and PASSTHROUGH_ALWAYS come from
+      # config/settings.env; see "Pinned control-plane hosts" in docs/jetson.md.
       # iptables REDIRECT delivers to the LAN address, so listen beyond loopback.
       PROXY_LISTEN_HOST: 0.0.0.0
       NATIVE_TEMPLATE: /data/native-template.bin

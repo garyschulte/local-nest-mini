@@ -170,14 +170,15 @@ sudo nvpmodel -m 0 && sudo jetson_clocks
 
 ## Setup
 
-Run everything from the repo root. `compose.jetson.yml` mounts `./.env`,
-`./data`, `./proxy-config` and `./models/...` relative to its own directory, so
+Run everything from the repo root. `compose.jetson.yml` reads `./.env` and
+`./config/settings.env`, and mounts `./config`, `./data`, `./proxy-config` and `./models/...` relative to its own directory, so
 these paths are not optional:
 
 ```
 local-nest-mini/
 ├── compose.jetson.yml
-├── .env
+├── .env              (secrets only)
+├── config/settings.env
 ├── data/
 ├── proxy-config/
 └── models/
@@ -206,9 +207,9 @@ docker run --rm -v "$PWD/proxy-config:/app/proxy-config" localhost/local-nest-mi
 ```
 
 To use another model (for example `small.en`, slower but more accurate), convert
-it the same way and set `STT_MODEL=/app/models/stt/futo-small.en.bin` in `.env`.
+it the same way and set `STT_MODEL=/app/models/stt/futo-small.en.bin` in `config/settings.env`.
 
-Create `.env`:
+Create `config/settings.env` (see [Settings](#settings)):
 
 ```sh
 LLM_BASE_URL=http://127.0.0.1:11434/v1
@@ -216,8 +217,15 @@ LLM_MODEL=gemma4:e4b
 LLM_API=chat_completions
 LLM_REASONING_EFFORT=none
 PLAYER_ENABLED=1
-OUTPUT_MODE=native
 FAST_TTS_THREADS=3
+```
+
+and `.env`, for whichever of the secrets you use:
+
+```sh
+BRAVE_API_KEY=...
+PANDORA_USER=...
+PANDORA_PASSWORD=...
 ```
 
 ## Run
@@ -273,20 +281,13 @@ Other pipeline settings, rarely changed:
 | `S3_SILENCE` | 0.9 | seconds `nest-s3` waits after the last audio chunk before answering a turn that did not mark its own end |
 | `S3_NO_SPEECH` | 5.0 | seconds of audio without speech after which `nest-s3` ends the turn quietly |
 
-### Changing settings while it runs
+### Settings
 
-Settings come from `.env`. A change there takes effect when the containers are
-recreated; the image is not rebuilt:
+There are two files:
 
-```sh
-docker compose -f compose.jetson.yml up -d
-```
-
-Most of the settings you tune can instead change with no restart at all, in
-`config/settings.env`. Compose mounts `config/` at `/app/config` in every
-container, so `docker compose exec nest-assistant ls config` lists the same
-files as `ls config` on the host. `nest-assistant` and `nest-s3` check the file
-every two seconds:
+- **`.env`** holds only secrets: `LLM_API_KEY`, `BRAVE_API_KEY`,
+  `PANDORA_USER` and `PANDORA_PASSWORD`.
+- **`config/settings.env`** holds everything else. It is in `.gitignore`.
 
 ```sh
 cp config/settings.env.example config/settings.env
@@ -295,36 +296,34 @@ cp config/settings.env.example config/settings.env
 #   PIPER_VOICE=en_US-lessac-medium
 ```
 
-A line in `settings.env` overrides the same name in `.env`. Delete the line to
-go back to the `.env` value. Each change is logged as a `settings_reloaded`
-event, which lists the names that changed but not their values:
+Most settings apply within two seconds of saving, with no restart.
+`nest-assistant` and `nest-s3` check the file every two seconds and log a
+`settings_reloaded` event naming what changed (names only, not values):
 
 ```sh
 docker compose -f compose.jetson.yml logs -f nest-assistant nest-s3 | grep settings_reloaded
 ```
 
-`config/settings.env.example` lists every setting the file can change, with
-its default. These cover:
+A few settings are read only at start-up: Cast (`PLAYER_ENABLED`,
+`CAST_HOSTS`, ...), the speech-to-text model and threads, extra skill modules,
+the proxy's pinned hosts and `TZ`. They are the last section of
+`config/settings.env.example`. After changing one, recreate the containers;
+the image is not rebuilt:
 
-- the model (`LLM_BASE_URL`, `LLM_MODEL`, ...);
-- web search;
-- conversation memory;
-- end-of-speech detection (`S3_*`);
-- voices and pitch;
-- music, news, weather, timers and housekeeping.
+```sh
+docker compose -f compose.jetson.yml up -d
+```
 
-Some names in the file are ignored and listed under `ignored` in the log; set
-those in `.env` and recreate the containers. These are:
+Until then the change is listed as `pending`, in the log and in
+`curl -s localhost:8099/health | jq .settings`.
 
-- ports and paths;
-- `OUTPUT_MODE`;
-- Cast and proxy settings;
-- anything a service reads only at start-up;
-- secrets: `LLM_API_KEY`, `BRAVE_API_KEY`, `PANDORA_USER` and
-  `PANDORA_PASSWORD`. Keeping them out means `config/settings.env` holds
-  nothing secret.
+Wiring that must agree between services (ports, paths, `OUTPUT_MODE`) is set in
+`compose.jetson.yml` and wins over both files; a line for it in `settings.env`
+stays `pending`.
 
-`config/settings.env` is in `.gitignore`.
+Compose mounts `config/` at `/app/config` in every container, so
+`docker compose exec nest-assistant ls config` lists the same files as
+`ls config` on the host.
 
 A few changes have side effects:
 
@@ -346,7 +345,7 @@ A file that is empty or unreadable is ignored: the assistant keeps the last
 prompt it loaded, and logs `system_prompt_unreadable` once. The image also
 carries a copy in `/app/config`, which the mount hides; it is used only if
 `config/` is not mounted. Point `SYSTEM_PROMPT_FILE` in
-`.env` at another file to use that instead.
+`config/settings.env` at another file to use that instead.
 
 The prompt is tracked in git, unlike `settings.env`, so your changes show up in
 `git diff`.
@@ -465,14 +464,14 @@ copy can be replayed to every speaker.
 Capture it once by allowing the path upstream, then store and re-close:
 
 ```sh
-set_env() { sed -i "/^$1=/d" .env; echo "$1=$2" >> .env; }
+set_env() { sed -i "/^$1=/d" config/settings.env; echo "$1=$2" >> config/settings.env; }
 
 set_env UPSTREAM_ALLOW clients3.google.com/cast/chromecast
 docker compose -f compose.jetson.yml up -d --force-recreate nest-proxy
 # reboot the Nest so it fetches it, then:
 docker compose -f compose.jetson.yml exec nest-proxy python -m app.capture_baseconfig --list
 docker compose -f compose.jetson.yml exec nest-proxy python -m app.capture_baseconfig
-sed -i '/^UPSTREAM_ALLOW=/d' .env
+sed -i '/^UPSTREAM_ALLOW=/d' config/settings.env
 docker compose -f compose.jetson.yml up -d --force-recreate nest-proxy
 ```
 
@@ -585,7 +584,7 @@ their protocol, and the `app/bootstrap.py` approach used for `googleoauthtoken`
 is unavailable. Fortunately none of them are required — on this device they
 retry, fail and are ignored.
 
-Two escape hatches remain for a device that does need them, both set in `.env`.
+Two escape hatches remain for a device that does need them, both set in `config/settings.env`.
 Neither is needed on a Nest Audio at firmware 3.78.540761:
 
 ```sh
@@ -600,7 +599,7 @@ BLACKHOLE_HOSTS=homeplatformmesh-pa.googleapis.com,play.googleapis.com
 `BLACKHOLE_HOSTS` was tried and made no difference: this device treats a dead
 connection exactly like a certificate error. It is checked **before**
 `PASSTHROUGH_HOSTS`, so a host in both is refused — which silently defeats a
-passthrough test if a stale `BLACKHOLE_HOSTS` line is left in `.env`.
+passthrough test if a stale `BLACKHOLE_HOSTS` line is left in `config/settings.env`.
 
 Restart the proxy after changing either:
 
@@ -663,7 +662,7 @@ ls data/cast                     # three .js files
 
 The script pins the SDK files by SHA-256 and fails if Google has changed them.
 
-Then in `.env`:
+Then in `config/settings.env`:
 
 ```sh
 PLAYER_ENABLED=1
@@ -883,7 +882,7 @@ Music files on a DLNA media server on your LAN play the same way, with the
 same pausing, resuming and "what's playing". The Jetson reads the server's
 catalogue, downloads each track and casts it (FLAC and other formats are
 converted to MP3; MP3 and AAC are copied as they are). Point it at the
-server's description document in `.env`, then recreate the assistant:
+server's description document in `config/settings.env` (it applies within seconds):
 
 ```sh
 DLNA_URL=http://<server>:8200/rootDesc.xml      # MiniDLNA; e.g. a GL.iNet router's
@@ -955,7 +954,7 @@ Fetching a feed waits at most `NEWS_TIMEOUT` (8) seconds.
 These are answered from the Jetson's clock (`app/clock.py`), not the model.
 Compose mounts the host's `/etc/localtime`, so the answer is in the Jetson's
 time zone. Check it with `timedatectl` on the host, or set one explicitly in
-`.env`:
+`config/settings.env` (then `up -d`):
 
 ```sh
 TZ=America/Los_Angeles
@@ -981,8 +980,8 @@ logged.
 Piper names can be written in any case
 (`EN_US-lessac-medium` works). To use another voice, fetch it with the TTS
 models (only missing files are downloaded). The download reads `PIPER_VOICE`,
-`SKILL_VOICE` and `PIPER_EXTRA_VOICES` from `config/settings.env`, but not from
-`.env`; for a voice named only in `.env`, pass it in:
+`SKILL_VOICE` and `PIPER_EXTRA_VOICES` from `config/settings.env`, or from
+the environment, as here:
 
 ```sh
 docker run --rm -v "$PWD:/repo" localhost/local-nest-mini:jetson \
@@ -1000,7 +999,7 @@ download. The task's `tts` engine in the monitor names the voice used.
 
 `app/weather.py` answers weather questions from
 [Open-Meteo](https://open-meteo.com), which needs no account or API key. Set
-where the speakers are in `.env`:
+where the speakers are in `config/settings.env`:
 
 ```sh
 WEATHER_LOCATION=Springfield, Illinois   # a town; "town, state" or "town, country" picks the right one
@@ -1187,7 +1186,7 @@ A skill that needs to speak later, as timers do, uses the Cast path
 ### Conversation memory
 
 `app/conversation.py` keeps the dialogue so follow-up questions work, which costs
-prefill on every turn. These settings control it, all usable from `.env`:
+prefill on every turn. These settings control it, all in `config/settings.env` and live except `HISTORY_FILE`:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |

@@ -25,16 +25,18 @@ Shared settings:
                                  scripts always set it; the default serves
                                  local runs and tests without needing root.
 
-Live settings:
+Settings:
 
-    A settings file (SETTINGS_FILE, default /app/config/settings.env;
-    compose mounts ./config at /app/config) overrides the environment for the names in LIVE,
-    while the services run. It has the same KEY=VALUE lines as .env. watch()
-    rereads it when it changes; on_change(fn) registers a function that
-    rebuilds a module's constants from the readers above, and runs it after
-    each change. Removing a line falls back to .env. Names not in LIVE are
-    ignored there (and logged): they are read once at start-up, or are secrets,
-    and stay in .env, applied by recreating the containers.
+    Secrets live in .env; every other setting in config/settings.env. Compose
+    loads both into each container's environment when it creates it, so any
+    name there applies after "docker compose up -d" (no rebuild).
+
+    The names in LIVE also apply while the services run: the file
+    (SETTINGS_FILE, default /app/config/settings.env; compose mounts ./config
+    at /app/config) overrides the environment for them. watch() rereads it
+    when it changes; on_change(fn) registers a function that rebuilds a
+    module's constants from the readers above, and runs it after each change.
+    A changed name not in LIVE is logged as pending until "up -d".
 
 Only the standard library is imported here, so any module can use it.
 """
@@ -51,7 +53,7 @@ FALSY = frozenset({"0", "false", "no", "off"})
 DEFAULT_DATA_DIR = "data"
 DEFAULT_SETTINGS_FILE = "/app/config/settings.env"
 
-# Settings the running services pick up from the settings file. Each is read at
+# Settings the running services pick up from the settings file without "up -d". Each is read at
 # the point of use, or by a module's on_change function.
 LIVE = frozenset({
     # Language model (the key stays in .env)
@@ -83,6 +85,7 @@ LIVE = frozenset({
 })
 
 _overlay = {}  # LIVE name -> value from the settings file
+_pending = []  # other names the file changed since start-up
 _stamp = None  # the file's (inode, mtime, size) when last read
 _listeners = []
 _reload_lock = threading.Lock()
@@ -178,7 +181,7 @@ def reload(path=None) -> set:
 
     A missing or unreadable file counts as empty, so every name falls back to
     the environment. Listeners run after any change."""
-    global _overlay, _stamp
+    global _overlay, _stamp, _pending
     path = Path(path) if path else settings_file()
     with _reload_lock:
         try:
@@ -197,17 +200,20 @@ def reload(path=None) -> set:
                 values, unreadable = {}, exc
         _stamp = stamp
         overlay = {name: value for name, value in values.items() if name in LIVE}
-        ignored = sorted(set(values) - LIVE)
+        # Read once at start-up: differs from the environment until "up -d".
+        pending = sorted(name for name, value in values.items()
+                         if name not in LIVE and os.environ.get(name) != value)
         changed = {name for name in set(overlay) | set(_overlay)
                    if overlay.get(name) != _overlay.get(name)}
         _overlay = overlay
+        _pending = pending
         listeners = list(_listeners) if changed else []
     from .log import event, failure  # log imports this module
     if unreadable is not None:
         failure("settings_unreadable", unreadable)
-    if changed or ignored:
+    if changed or pending:
         # Names only: values can say where the house is.
-        event("settings_reloaded", file=str(path), changed=sorted(changed), ignored=ignored)
+        event("settings_reloaded", file=str(path), changed=sorted(changed), pending=pending)
     for listener in listeners:
         try:
             listener()
@@ -225,6 +231,11 @@ def on_change(listener):
 def overridden() -> list:
     """The names the settings file currently sets."""
     return sorted(_overlay)
+
+
+def pending() -> list:
+    """Names the file sets that wait for "docker compose up -d"."""
+    return list(_pending)
 
 
 def watch(interval: float = 2.0) -> None:

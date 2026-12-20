@@ -41,8 +41,14 @@ class ReloadTests(unittest.TestCase):
             changed = self.write("S3_ENDPOINT_SILENCE=1.2\nLISTEN_PORT=1\n")
             self.assertEqual(changed, {"S3_ENDPOINT_SILENCE"})
             self.assertEqual(config.env_float("S3_ENDPOINT_SILENCE", 0), 1.2)
-            self.assertEqual(config.env_int("LISTEN_PORT", 0), 8099)  # not live: ignored
+            self.assertEqual(config.env_int("LISTEN_PORT", 0), 8099)  # not live: waits for up -d
             self.assertEqual(config.overridden(), ["S3_ENDPOINT_SILENCE"])
+            self.assertEqual(config.pending(), ["LISTEN_PORT"])
+
+    def test_a_name_already_in_the_environment_is_not_pending(self):
+        with patch.dict(os.environ, {"PLAYER_ENABLED": "1"}):
+            self.write("PLAYER_ENABLED=1\nCAST_HOSTS=192.0.2.10\n")
+            self.assertEqual(config.pending(), ["CAST_HOSTS"])
 
     def test_secrets_are_not_live(self):
         for name in ("LLM_API_KEY", "BRAVE_API_KEY", "PANDORA_USER", "PANDORA_PASSWORD"):
