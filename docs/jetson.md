@@ -960,8 +960,10 @@ time zone. Check it with `timedatectl` on the host, or set one explicitly in
 TZ=America/Los_Angeles
 ```
 
-Other time questions, such as "what time is it in Tokyo", still go to the
-model.
+Common mishearings ("what's time is it") count too. Other time questions, such
+as "what time is it in Tokyo", go to the model. It has no clock of its own, so
+each question is sent with the local date and time after it. The note is not
+kept in the conversation history.
 
 ### Which voice is answering
 

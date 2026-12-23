@@ -11,7 +11,7 @@ from .config import env_str
 from .log import event
 from .tasks import TaskCancelled
 from .sentences import LineBuffer
-from . import conversation, llm, skills, speech, web_tools
+from . import clock, conversation, llm, skills, speech, web_tools
 
 
 # The system prompt is config/system-prompt.md: compose mounts config/ at
@@ -270,6 +270,12 @@ def _request_response(messages, *, on_sentence=None, check=None, task_id=None) -
                                 check=check, task_id=task_id)
 
 
+def _with_time(message) -> dict:
+    """The question as the model sees it, followed by the local time. Only this
+    request carries the note: the history keeps the bare question."""
+    return {**message, "content": f"{message['content']}\n{clock.context_note()}"}
+
+
 def respond(text: str, *, on_sentence=None, check=None, task_id=None, speaker=None) -> str:
     text = (text or "").strip()
     if not text:
@@ -299,6 +305,7 @@ def respond(text: str, *, on_sentence=None, check=None, task_id=None, speaker=No
             else:
                 user_message = {"role": "user", "content": text}
                 messages = conv.request_messages(user_message)
+                messages[-1] = _with_time(user_message)
                 if task_id is not None:
                     reply = _request_response(messages, on_sentence=on_sentence, check=check, task_id=task_id)
                 elif on_sentence is None and check is None:

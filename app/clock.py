@@ -5,8 +5,12 @@
     what year is it / what month is it
 
 The clock is the container's local time: the host's /etc/localtime (mounted by
-compose.jetson.yml), or TZ in .env, e.g. TZ=America/Los_Angeles. Answers are
+compose.jetson.yml), or TZ in config/settings.env, e.g. TZ=America/Los_Angeles. Answers are
 spelled out in words, which the speech models read reliably.
+
+Speech recognition often blends "what's the time" and "what time is it", so
+"what's time is it" and "what time it is" count too. Questions the skills leave
+to the model ("what time is it in Tokyo") carry context_note(), its only clock.
 """
 
 from datetime import datetime
@@ -64,14 +68,22 @@ def say_date(moment) -> str:
     return f"{moment:%A}, {moment:%B} {ordinal(moment.day)}"
 
 
+def context_note() -> str:
+    """The local date and time, for the model to read with a question."""
+    moment = now()
+    return (f"[Local date and time: {moment:%A}, {moment:%B} {moment.day}, {moment.year}, "
+            f"{moment:%I:%M %p %Z}".rstrip() + "]")
+
+
 _TIME = (r"what('s| is) the (current )?time( now| right now)?"
-         r"|what time is it( now| right now)?"
+         r"|what('s| is)? (the )?(current )?times? (is it|it is)( now| right now)?"
+         r"|what's time( now| right now)?"
          r"|(do you (have|know) )?(what )?the time"
          r"|tell me (what )?the time( is)?"
          r"|time( please| now)?|current time")
 _DATE = (r"what('s| is) (the date|today's date|the date today|today)( today)?"
-         r"|what day is (it|today)( today)?|what day of the week is it( today)?"
-         r"|(tell me )?today's date|what date is (it|today)")
+         r"|what('s| is)? (the )?(day|date) (is it|it is|is today)( today)?|what day of the week is it( today)?"
+         r"|(tell me )?today's date")
 
 
 @skills.skill("time", _TIME, log=False, priority=skills.INFO)
@@ -84,13 +96,13 @@ def _date(match, text):
     return f"Today is {say_date(now())}."
 
 
-@skills.skill("year", r"what year is it( now)?|what('s| is) the (current )?year", log=False,
+@skills.skill("year", r"what('s| is)? (the )?year (is it|it is)( now)?|what('s| is) the (current )?year", log=False,
               priority=skills.INFO)
 def _year(match, text):
     return f"It's {say_year(now().year)}."
 
 
-@skills.skill("month", r"what month is it( now)?|what('s| is) the (current )?month", log=False,
+@skills.skill("month", r"what('s| is)? (the )?month (is it|it is)( now)?|what('s| is) the (current )?month", log=False,
               priority=skills.INFO)
 def _month(match, text):
     return f"It's {now():%B}."

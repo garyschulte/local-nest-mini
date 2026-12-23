@@ -13,6 +13,8 @@ from app import conversation, llm, processor
 from app.tasks import TaskCancelled, TaskStore
 from tests.support import post_json, serving
 
+WITH_TIME = processor._with_time  # ProcessorTests replaces it
+
 
 class FakeAPI(BaseHTTPRequestHandler):
     def do_POST(self):
@@ -46,6 +48,10 @@ class ProcessorTests(unittest.TestCase):
         inline = patch.object(conversation, "_spawn", lambda target, args: target(*args))
         inline.start()
         self.addCleanup(inline.stop)
+        # The time note changes by the minute; test_the_model_is_told_the_time covers it.
+        plain = patch.object(processor, "_with_time", dict)
+        plain.start()
+        self.addCleanup(plain.stop)
         self.api.requests = []
         self.api.bodies = []
         self.api.content_type = "application/json"
@@ -61,6 +67,16 @@ class ProcessorTests(unittest.TestCase):
         }, clear=True)
         env.start()
         self.addCleanup(env.stop)
+
+    def test_the_model_is_told_the_time_but_the_history_is_not(self):
+        note = "[Local date and time: Sunday, December 13, 2026, 04:05 PM PST]"
+        with patch.object(processor, "_with_time", WITH_TIME), \
+                patch.object(processor.clock, "context_note", return_value=note):
+            processor.respond("What time is it in Tokyo?")
+        self.assertEqual(self.api.requests[-1]["body"]["messages"][-1],
+                         {"role": "user", "content": f"What time is it in Tokyo?\n{note}"})
+        self.assertEqual(self.conv.history[0],
+                         {"role": "user", "content": "What time is it in Tokyo?"})
 
     def test_prompt_unicode_markup_and_optional_fields(self):
         self.assertEqual(processor.respond("  Hello  "), self.reply)

@@ -43,19 +43,25 @@ class ClockSkillTests(unittest.TestCase):
 
     def test_time(self):
         for text in ("What time is it?", "Hey Google, what's the time?", "Do you have the time?",
-                     "Tell me the time, please.", "Time.", "What time is it right now?"):
+                     "Tell me the time, please.", "Time.", "What's time is it?",
+                     "What time it is?", "What's the time is it?", "What times is it?", "What time is it right now?"):
             with self.subTest(text=text):
                 self.assertEqual(self.say(text), ("time", "It's four oh five in the afternoon."))
 
     def test_date(self):
         for text in ("What's the date?", "What day is it today?", "What is today's date?",
-                     "What's today?", "What day of the week is it?"):
+                     "What's today?", "What day of the week is it?", "What's day is it?", "What date is it?",
+                     "What day is today?"):
             with self.subTest(text=text):
                 self.assertEqual(self.say(text), ("date", "Today is Sunday, December thirteenth."))
 
     def test_year_and_month(self):
         self.assertEqual(self.say("What year is it?"), ("year", "It's twenty twenty six."))
         self.assertEqual(self.say("What month is it?"), ("month", "It's December."))
+
+    def test_note_for_the_model(self):
+        self.assertEqual(clock.context_note(),
+                         "[Local date and time: Sunday, December 13, 2026, 04:05 PM]")
 
     def test_neither_kept_in_the_conversation_nor_logged_as_a_command(self):
         before = len(skills.recent_commands())
@@ -65,6 +71,7 @@ class ClockSkillTests(unittest.TestCase):
     def test_other_time_questions_are_left_alone(self):
         self.assertIsNone(self.say("What time is it in Tokyo?"))
         self.assertIsNone(self.say("What time does the store close?"))
+        self.assertIsNone(self.say("What is time?"))
         self.assertEqual(self.say("How much time is left?")[0], "timer_query")
 
 
